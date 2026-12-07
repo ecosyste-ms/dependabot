@@ -60,6 +60,12 @@ module Hosts
       "https://github.com/#{repository.full_name}"
     end
 
+    def raw_file_url(repository, path, sha = nil)
+      sha ||= repository.default_branch
+      encoded_sha = sha.to_s.split('/').map { |part| ERB::Util.url_encode(part) }.join('/')
+      "https://raw.githubusercontent.com/#{repository.full_name}/#{encoded_sha}/#{path}"
+    end
+
     def issue_url(repository, issue)
       html_url(repository) + "/#{issue.pull_request ? 'pull' : 'issues'}/#{issue.number}"
     end

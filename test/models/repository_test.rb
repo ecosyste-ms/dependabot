@@ -13,6 +13,22 @@ class RepositoryTest < ActiveSupport::TestCase
     )
   end
 
+  def stub_dependabot_config_requests(status:, body: '')
+    Repository::DEPENDABOT_CONFIG_PATHS.each do |path|
+      stub_request(:get, "https://raw.githubusercontent.com/owner/repo/main/#{path}")
+        .to_return(status: status, body: body)
+    end
+  end
+
+  def stub_repository_details
+    stub_request(:get, @repository.repos_api_url)
+      .to_return(
+        status: 200,
+        body: { owner: "owner", status: nil, default_branch: "main", fork: false, archived: false }.to_json,
+        headers: { 'Content-Type' => 'application/json' }
+      )
+  end
+
   context 'sync_details' do
     should "update repository from API response" do
       stub_request(:get, @repository.repos_api_url)
@@ -21,6 +37,7 @@ class RepositoryTest < ActiveSupport::TestCase
           body: { owner: "new-owner", status: nil, default_branch: "main", fork: false, archived: false }.to_json,
           headers: { 'Content-Type' => 'application/json' }
         )
+      stub_dependabot_config_requests(status: 404)
 
       @repository.sync_details
       @repository.reload
@@ -28,6 +45,62 @@ class RepositoryTest < ActiveSupport::TestCase
       assert_equal "new-owner", @repository.owner
       assert_equal "main", @repository.default_branch
       assert_not_nil @repository.last_synced_at
+    end
+
+    should "download and store dependabot.yml" do
+      config = "version: 2\nupdates: []\n"
+      stub_repository_details
+      stub_dependabot_config_requests(status: 200, body: config)
+
+      @repository.sync_details
+      @repository.reload
+
+      assert_equal config, @repository.dependabot_config
+      assert_equal '.github/dependabot.yml', @repository.dependabot_config_path
+      assert_not_nil @repository.dependabot_config_updated_at
+    end
+
+    should "fall back to dependabot.yaml" do
+      config = "version: 2\nupdates: []\n"
+      stub_repository_details
+      stub_request(:get, "https://raw.githubusercontent.com/owner/repo/main/.github/dependabot.yml")
+        .to_return(status: 404)
+      stub_request(:get, "https://raw.githubusercontent.com/owner/repo/main/.github/dependabot.yaml")
+        .to_return(status: 200, body: config)
+
+      @repository.sync_details
+      @repository.reload
+
+      assert_equal config, @repository.dependabot_config
+      assert_equal '.github/dependabot.yaml', @repository.dependabot_config_path
+    end
+
+    should "clear a stale config when both config paths are absent" do
+      checked_at = 1.day.ago
+      @repository.update!(dependabot_config: 'old config', dependabot_config_path: '.github/dependabot.yml', dependabot_config_updated_at: checked_at)
+      stub_repository_details
+      stub_dependabot_config_requests(status: 404)
+
+      @repository.sync_details
+      @repository.reload
+
+      assert_nil @repository.dependabot_config
+      assert_nil @repository.dependabot_config_path
+      assert @repository.dependabot_config_updated_at > checked_at
+    end
+
+    should "preserve an existing config when the raw file request fails" do
+      checked_at = 1.day.ago
+      @repository.update!(dependabot_config: 'old config', dependabot_config_path: '.github/dependabot.yml', dependabot_config_updated_at: checked_at)
+      stub_repository_details
+      stub_dependabot_config_requests(status: 500)
+
+      @repository.sync_details
+      @repository.reload
+
+      assert_equal 'old config', @repository.dependabot_config
+      assert_equal '.github/dependabot.yml', @repository.dependabot_config_path
+      assert_equal checked_at.to_i, @repository.dependabot_config_updated_at.to_i
     end
 
     should "mark repository as not_found on 404" do

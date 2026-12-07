@@ -1,4 +1,7 @@
 class Repository < ApplicationRecord
+  DEPENDABOT_CONFIG_PATHS = %w[.github/dependabot.yml .github/dependabot.yaml].freeze
+  DEPENDABOT_CONFIG_MAX_BYTES = 1.megabyte
+
   def self.sortable_columns
     {
       'issues_count' => 'issues_count',
@@ -123,7 +126,36 @@ class Repository < ApplicationRecord
     self.fork = json['fork'] == true
     self.archived = json['archived'] == true
     self.last_synced_at = Time.now
+    sync_dependabot_config
     self.save    
+  end
+
+  def sync_dependabot_config
+    return unless host.kind.to_s.casecmp?('github') && default_branch.present?
+
+    config = nil
+    connection = Faraday.new
+    connection.options.open_timeout = 5
+    connection.options.timeout = 10
+
+    DEPENDABOT_CONFIG_PATHS.each do |path|
+      response = connection.get(host.host_instance.raw_file_url(self, path))
+      if response.status == 200
+        body = response.body.to_s.dup.force_encoding(Encoding::UTF_8)
+        return if body.bytesize > DEPENDABOT_CONFIG_MAX_BYTES || !body.valid_encoding?
+
+        config = [path, body]
+        break
+      elsif response.status != 404
+        return
+      end
+    end
+
+    self.dependabot_config_path = config&.first
+    self.dependabot_config = config&.last
+    self.dependabot_config_updated_at = Time.current
+  rescue Faraday::Error
+    # Repository metadata should still sync when the raw file service is unavailable.
   end
 
   def repos_url
