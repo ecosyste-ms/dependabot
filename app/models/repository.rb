@@ -134,28 +134,24 @@ class Repository < ApplicationRecord
     return unless host.kind.to_s.casecmp?('github') && default_branch.present?
 
     config = nil
-    connection = Faraday.new
-    connection.options.open_timeout = 5
-    connection.options.timeout = 10
+    host_instance = host.host_instance
 
     DEPENDABOT_CONFIG_PATHS.each do |path|
-      response = connection.get(host.host_instance.raw_file_url(self, path))
-      if response.status == 200
-        body = response.body.to_s.dup.force_encoding(Encoding::UTF_8)
-        return if body.bytesize > DEPENDABOT_CONFIG_MAX_BYTES || !body.valid_encoding?
+      file = host_instance.file_contents(self, path, max_bytes: DEPENDABOT_CONFIG_MAX_BYTES)
+      next unless file
 
-        config = [path, body]
-        break
-      elsif response.status != 404
-        return
+      unless file[:content].nil?
+        body = file[:content].dup.force_encoding(Encoding::UTF_8)
+        config = [path, body] if body.valid_encoding?
       end
+      break
     end
 
     self.dependabot_config_path = config&.first
     self.dependabot_config = config&.last
     self.dependabot_config_updated_at = Time.current
-  rescue Faraday::Error
-    # Repository metadata should still sync when the raw file service is unavailable.
+  rescue Octokit::Error, Faraday::Error
+    # Repository metadata should still sync when GitHub is unavailable.
   end
 
   def repos_url

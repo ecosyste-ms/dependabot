@@ -70,8 +70,8 @@ module Hosts
       "#{url(repository)}/raw/#{sha}/"
     end
 
-    def raw_file_url(repository, path, sha = nil)
-      "#{raw_url(repository, sha)}#{path}"
+    def file_contents(repository, path, max_bytes: nil)
+      nil
     end
 
     def compare_url(repository, branch_one, branch_two)

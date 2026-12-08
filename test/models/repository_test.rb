@@ -1,4 +1,5 @@
 require "test_helper"
+require "base64"
 
 class RepositoryTest < ActiveSupport::TestCase
   setup do
@@ -13,10 +14,21 @@ class RepositoryTest < ActiveSupport::TestCase
     )
   end
 
-  def stub_dependabot_config_requests(status:, body: '')
+  def dependabot_contents_json(body)
+    {
+      type: 'file',
+      size: body.bytesize,
+      encoding: 'base64',
+      content: Base64.encode64(body)
+    }.to_json
+  end
+
+  def stub_dependabot_config_requests(status:, body: '', size: nil)
     Repository::DEPENDABOT_CONFIG_PATHS.each do |path|
-      stub_request(:get, "https://raw.githubusercontent.com/owner/repo/main/#{path}")
-        .to_return(status: status, body: body)
+      response_body = status == 200 ? dependabot_contents_json(body) : '{}'
+      response_body = JSON.parse(response_body).merge('size' => size).to_json if status == 200 && size
+      stub_request(:get, "https://api.github.com/repos/owner/repo/contents/#{path}?ref=main")
+        .to_return(status: status, body: response_body, headers: { 'Content-Type' => 'application/json' })
     end
   end
 
@@ -63,10 +75,10 @@ class RepositoryTest < ActiveSupport::TestCase
     should "fall back to dependabot.yaml" do
       config = "version: 2\nupdates: []\n"
       stub_repository_details
-      stub_request(:get, "https://raw.githubusercontent.com/owner/repo/main/.github/dependabot.yml")
-        .to_return(status: 404)
-      stub_request(:get, "https://raw.githubusercontent.com/owner/repo/main/.github/dependabot.yaml")
-        .to_return(status: 200, body: config)
+      stub_request(:get, "https://api.github.com/repos/owner/repo/contents/.github/dependabot.yml?ref=main")
+        .to_return(status: 404, body: '{}', headers: { 'Content-Type' => 'application/json' })
+      stub_request(:get, "https://api.github.com/repos/owner/repo/contents/.github/dependabot.yaml?ref=main")
+        .to_return(status: 200, body: dependabot_contents_json(config), headers: { 'Content-Type' => 'application/json' })
 
       @repository.sync_details
       @repository.reload
@@ -89,7 +101,7 @@ class RepositoryTest < ActiveSupport::TestCase
       assert @repository.dependabot_config_updated_at > checked_at
     end
 
-    should "preserve an existing config when the raw file request fails" do
+    should "preserve an existing config when the GitHub contents request fails" do
       checked_at = 1.day.ago
       @repository.update!(dependabot_config: 'old config', dependabot_config_path: '.github/dependabot.yml', dependabot_config_updated_at: checked_at)
       stub_repository_details
@@ -101,6 +113,35 @@ class RepositoryTest < ActiveSupport::TestCase
       assert_equal 'old config', @repository.dependabot_config
       assert_equal '.github/dependabot.yml', @repository.dependabot_config_path
       assert_equal checked_at.to_i, @repository.dependabot_config_updated_at.to_i
+    end
+
+    should "clear a stale config when the stored file is too large" do
+      checked_at = 1.day.ago
+      @repository.update!(dependabot_config: 'old config', dependabot_config_path: '.github/dependabot.yml', dependabot_config_updated_at: checked_at)
+      stub_repository_details
+      stub_dependabot_config_requests(status: 200, body: 'small', size: Repository::DEPENDABOT_CONFIG_MAX_BYTES + 1)
+
+      @repository.sync_details
+      @repository.reload
+
+      assert_nil @repository.dependabot_config
+      assert_nil @repository.dependabot_config_path
+      assert @repository.dependabot_config_updated_at > checked_at
+    end
+
+    should "clear a stale config when the stored file is not valid UTF-8" do
+      checked_at = 1.day.ago
+      invalid_body = [0xff].pack('C')
+      @repository.update!(dependabot_config: 'old config', dependabot_config_path: '.github/dependabot.yml', dependabot_config_updated_at: checked_at)
+      stub_repository_details
+      stub_dependabot_config_requests(status: 200, body: invalid_body)
+
+      @repository.sync_details
+      @repository.reload
+
+      assert_nil @repository.dependabot_config
+      assert_nil @repository.dependabot_config_path
+      assert @repository.dependabot_config_updated_at > checked_at
     end
 
     should "mark repository as not_found on 404" do
