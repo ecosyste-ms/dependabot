@@ -40,6 +40,20 @@ class HostTest < ActiveSupport::TestCase
     assert_raises(ActiveRecord::RecordNotFound) { Host.find_by_name!(nil) }
   end
 
+  test 'github file contents bounds the contents request timeout' do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repository = Repository.new(host: host, full_name: 'owner/repo', default_branch: 'main')
+    resource = stub(type: 'file', size: 0, content: '')
+    client = mock
+    client.stubs(:contents).returns(resource)
+    host_instance = host.host_instance
+    host_instance.expects(:api_client)
+      .with(nil, connection_options: { request: { timeout: 10, open_timeout: 5 } })
+      .returns(client)
+
+    host_instance.file_contents(repository, '.github/dependabot.yml')
+  end
+
   test 'github file contents uses the repository default branch and decodes base64 content' do
     host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
     repository = Repository.new(host: host, full_name: 'owner/repo', default_branch: 'feature/config#1')

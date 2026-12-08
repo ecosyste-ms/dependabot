@@ -63,7 +63,8 @@ module Hosts
     end
 
     def file_contents(repository, path, max_bytes: nil)
-      response = api_client.contents(repository.full_name, path: path, ref: repository.default_branch)
+      client = api_client(nil, connection_options: { request: { timeout: 10, open_timeout: 5 } })
+      response = client.contents(repository.full_name, path: path, ref: repository.default_branch)
       return unless response.type == 'file'
 
       size = response.size.to_i
