@@ -1,6 +1,14 @@
 module ApplicationHelper
   include Pagy::Frontend
 
+  MARKDOWN_RENDERER = Commonmarker.new(
+    options: {
+      extension: { table: true, autolink: true, strikethrough: true, tasklist: true, shortcodes: true, header_ids: "" },
+      render: { hardbreaks: true, github_pre_lang: true, escaped_char_spans: true, unsafe: true }
+    },
+    plugins: { syntax_highlighter: { theme: "base16-ocean.dark" } }
+  )
+
   def meta_title
     [@meta_title, 'Ecosyste.ms: Dependabot'].compact.join(' | ')
   end
@@ -47,10 +55,7 @@ module ApplicationHelper
   def render_markdown(str)
     return '' unless str.present?
     
-    # Configure CommonMarker to allow HTML tags needed for collapsible sections
-    Commonmarker.to_html(str, options: {
-      render: { unsafe: true }
-    }).html_safe
+    MARKDOWN_RENDERER.to_html(str).html_safe
   end
 
   def clean_dependabot_body(body)

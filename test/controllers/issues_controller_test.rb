@@ -18,6 +18,21 @@ class IssuesControllerTest < ActionDispatch::IntegrationTest
       </details>
       
       **Note:** This contains security fixes.
+
+      ### Package status
+
+      | Package | Guide |
+      | --- | --- |
+      | ~~old-name~~ | https://example.org/guide |
+
+      - [x] Published
+
+      First line
+      second line
+
+      ```ruby
+      puts "ready"
+      ```
     MARKDOWN
     
     issue = Issue.create!(
@@ -47,6 +62,14 @@ class IssuesControllerTest < ActionDispatch::IntegrationTest
     
     # Check that markdown links are converted to HTML
     assert_select 'a[href="https://github.com/lodash/lodash"]'
+    assert_select 'h3#package-status a[href="#package-status"]'
+    assert_select 'table td del', text: 'old-name'
+    assert_select 'table td a[href="https://example.org/guide"]', text: 'https://example.org/guide'
+    assert_select 'li input[type="checkbox"][checked]'
+    assert_select 'p', text: /First line/ do
+      assert_select 'br'
+    end
+    assert_select 'pre[lang="ruby"] code span'
   end
   
   test "should show issue without body gracefully" do
