@@ -78,7 +78,7 @@
           <div class="card-body">
             <h6 class="card-title">Dependabot Config</h6>
             <p class="small text-muted mb-2"><code><%= @repository.dependabot_config_path %></code></p>
-            <pre class="small overflow-auto mb-0" style="max-height: 24rem;"><%= @repository.dependabot_config %></pre>
+            <pre class="small overflow-auto mb-0 dependabot-config"><%= @repository.dependabot_config %></pre>
           </div>
         </div>
       <% end %>

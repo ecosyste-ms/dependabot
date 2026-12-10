@@ -1,6 +1,6 @@
 class Repository < ApplicationRecord
   DEPENDABOT_CONFIG_PATHS = %w[.github/dependabot.yml .github/dependabot.yaml].freeze
-  DEPENDABOT_CONFIG_MAX_BYTES = 1.megabyte
+  DEPENDABOT_CONFIG_MAX_BYTES = 64.kilobytes
 
   def self.sortable_columns
     {
@@ -126,7 +126,6 @@ class Repository < ApplicationRecord
     self.fork = json['fork'] == true
     self.archived = json['archived'] == true
     self.last_synced_at = Time.now
-    sync_dependabot_config
     self.save    
   end
 
@@ -150,8 +149,12 @@ class Repository < ApplicationRecord
     self.dependabot_config_path = config&.first
     self.dependabot_config = config&.last
     self.dependabot_config_updated_at = Time.current
-  rescue Octokit::Error, Faraday::Error
-    # Repository metadata should still sync when GitHub is unavailable.
+    save
+  rescue *(Hosts::Github::IGNORABLE_EXCEPTIONS - [Octokit::Unauthorized]), Faraday::TimeoutError, Faraday::ConnectionFailed
+    # A transient failure leaves the stored config unchanged; errors that
+    # Sidekiq should retry, like rate limiting or a revoked token, propagate.
+    # Octokit::Unauthorized is excluded from the ignorable list here because a
+    # revoked token should fail the job rather than silently skip every sync.
   end
 
   def repos_url
@@ -278,6 +281,7 @@ class Repository < ApplicationRecord
     return if owner_hidden?
 
     sync_details
+    SyncDependabotConfigWorker.perform_async(id)
   end
   
   def avatar_url

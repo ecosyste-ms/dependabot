@@ -65,7 +65,8 @@ module Hosts
     def file_contents(repository, path, max_bytes: nil)
       client = api_client(nil, connection_options: { request: { timeout: 10, open_timeout: 5 } })
       response = client.contents(repository.full_name, path: path, ref: repository.default_branch)
-      return unless response.type == 'file'
+      # the contents API returns an array when the path is a directory
+      return if response.is_a?(Array) || response.type != 'file'
 
       size = response.size.to_i
       if !response.content.nil? && (max_bytes.nil? || size <= max_bytes)
