@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_07_10_153105) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_07_194200) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pg_stat_statements"
@@ -206,6 +206,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_07_10_153105) do
     t.integer "bot_pull_requests_count"
     t.datetime "created_at", null: false
     t.string "default_branch"
+    t.text "dependabot_config"
+    t.string "dependabot_config_path"
+    t.datetime "dependabot_config_updated_at"
     t.boolean "fork", default: false, null: false
     t.string "full_name"
     t.integer "host_id"
