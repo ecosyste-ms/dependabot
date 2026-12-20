@@ -1,4 +1,5 @@
 require "test_helper"
+require "base64"
 
 class HostTest < ActiveSupport::TestCase
   test 'find_by_name finds host by exact name' do
@@ -37,6 +38,65 @@ class HostTest < ActiveSupport::TestCase
 
   test 'find_by_name! raises RecordNotFound for blank name' do
     assert_raises(ActiveRecord::RecordNotFound) { Host.find_by_name!(nil) }
+  end
+
+  test 'github file contents returns nil when the path is a directory' do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repository = Repository.new(host: host, full_name: 'owner/repo', default_branch: 'main')
+    client = mock
+    client.stubs(:contents).returns([stub(type: 'dir'), stub(type: 'dir')])
+    host_instance = host.host_instance
+    host_instance.stubs(:api_client).returns(client)
+
+    assert_nil host_instance.file_contents(repository, '.github')
+  end
+
+  test 'github file contents uses the repository default branch and decodes base64 content' do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repository = Repository.new(host: host, full_name: 'owner/repo', default_branch: 'feature/config#1')
+    content = "version: 2\n"
+    resource = stub(type: 'file', size: content.bytesize, content: Base64.encode64(content))
+    client = mock
+    client.expects(:contents)
+      .with('owner/repo', path: '.github/dependabot.yml', ref: 'feature/config#1')
+      .returns(resource)
+    host_instance = host.host_instance
+    host_instance.stubs(:api_client).returns(client)
+
+    file = host_instance.file_contents(repository, '.github/dependabot.yml')
+
+    assert_equal content.bytesize, file[:size]
+    assert_equal content, file[:content]
+  end
+
+  test 'github file contents preserves an empty file' do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repository = Repository.new(host: host, full_name: 'owner/repo', default_branch: 'main')
+    resource = stub(type: 'file', size: 0, content: '')
+    client = mock
+    client.stubs(:contents).returns(resource)
+    host_instance = host.host_instance
+    host_instance.stubs(:api_client).returns(client)
+
+    file = host_instance.file_contents(repository, '.github/dependabot.yml')
+
+    assert_equal 0, file[:size]
+    assert_equal '', file[:content]
+  end
+
+  test 'github file contents does not decode content over the byte limit' do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repository = Repository.new(host: host, full_name: 'owner/repo', default_branch: 'main')
+    resource = stub(type: 'file', size: 2, content: Base64.encode64('aa'))
+    client = mock
+    client.stubs(:contents).returns(resource)
+    host_instance = host.host_instance
+    host_instance.stubs(:api_client).returns(client)
+
+    file = host_instance.file_contents(repository, '.github/dependabot.yml', max_bytes: 1)
+
+    assert_equal 2, file[:size]
+    assert_nil file[:content]
   end
 
   test 'validates uniqueness case-insensitively' do

@@ -620,6 +620,16 @@ components:
           format: date-time
         status:
           type: string
+        dependabot_config_path:
+          type: string
+          description: Path of the collected Dependabot configuration file
+        dependabot_config:
+          type: string
+          description: Raw contents of the repository's Dependabot configuration file
+        dependabot_config_updated_at:
+          type: string
+          format: date-time
+          description: When the repository's Dependabot configuration location was last checked
         issues_count:
           type: integer
         pull_requests_count:

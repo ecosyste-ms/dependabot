@@ -1,3 +1,5 @@
+require 'base64'
+
 module Hosts
   class Github < Base
     IGNORABLE_EXCEPTIONS = [
@@ -58,6 +60,22 @@ module Hosts
 
     def html_url(repository)
       "https://github.com/#{repository.full_name}"
+    end
+
+    def file_contents(repository, path, max_bytes: nil)
+      client = api_client(nil, connection_options: { request: { timeout: 10, open_timeout: 5 } })
+      response = client.contents(repository.full_name, path: path, ref: repository.default_branch)
+      # the contents API returns an array when the path is a directory
+      return if response.is_a?(Array) || response.type != 'file'
+
+      size = response.size.to_i
+      if !response.content.nil? && (max_bytes.nil? || size <= max_bytes)
+        content = Base64.decode64(response.content)
+      end
+
+      { size: size, content: content }
+    rescue Octokit::NotFound
+      nil
     end
 
     def issue_url(repository, issue)

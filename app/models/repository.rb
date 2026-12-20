@@ -1,4 +1,7 @@
 class Repository < ApplicationRecord
+  DEPENDABOT_CONFIG_PATHS = %w[.github/dependabot.yml .github/dependabot.yaml].freeze
+  DEPENDABOT_CONFIG_MAX_BYTES = 64.kilobytes
+
   def self.sortable_columns
     {
       'issues_count' => 'issues_count',
@@ -126,6 +129,34 @@ class Repository < ApplicationRecord
     self.save    
   end
 
+  def sync_dependabot_config
+    return unless host.kind.to_s.casecmp?('github') && default_branch.present?
+
+    config = nil
+    host_instance = host.host_instance
+
+    DEPENDABOT_CONFIG_PATHS.each do |path|
+      file = host_instance.file_contents(self, path, max_bytes: DEPENDABOT_CONFIG_MAX_BYTES)
+      next unless file
+
+      unless file[:content].nil?
+        body = file[:content].dup.force_encoding(Encoding::UTF_8)
+        config = [path, body] if body.valid_encoding?
+      end
+      break
+    end
+
+    self.dependabot_config_path = config&.first
+    self.dependabot_config = config&.last
+    self.dependabot_config_updated_at = Time.current
+    save
+  rescue *(Hosts::Github::IGNORABLE_EXCEPTIONS - [Octokit::Unauthorized]), Faraday::TimeoutError, Faraday::ConnectionFailed
+    # A transient failure leaves the stored config unchanged; errors that
+    # Sidekiq should retry, like rate limiting or a revoked token, propagate.
+    # Octokit::Unauthorized is excluded from the ignorable list here because a
+    # revoked token should fail the job rather than silently skip every sync.
+  end
+
   def repos_url
     "https://repos.ecosyste.ms/hosts/#{host.name}/repositories/#{full_name}"
   end
@@ -250,6 +281,7 @@ class Repository < ApplicationRecord
     return if owner_hidden?
 
     sync_details
+    SyncDependabotConfigWorker.perform_async(id)
   end
   
   def avatar_url
