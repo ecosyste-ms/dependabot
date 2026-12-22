@@ -780,18 +780,20 @@ class Issue < ApplicationRecord
           end
         end
         supported_purl_types = Package::ECOSYSTEM_TO_PURL_TYPE.values.uniq
-        
-        # Filter packages to only include Dependabot-supported ecosystems
-        supported_packages = data.select do |package|
+
+        # The packages API returns ecosystem names (e.g. 'rubygems') in the
+        # ecosystem field, not PURL types (e.g. 'gem'), so filter and map on
+        # the type parsed from each package's purl. Fall back to the
+        # ecosystem name when a package has no purl.
+        data.each do |package|
+          purl_type = package['purl']&.match(%r{\Apkg:([^/]+)/})&.[](1)
+          if purl_type && supported_purl_types.include?(purl_type)
+            return purl_to_ecosystem[purl_type]
+          end
+
           ecosystem = package['ecosystem']
-          ecosystem && supported_purl_types.include?(ecosystem)
-        end
-        
-        # Return the Dependabot ecosystem name for the first supported package
-        first_supported_package = supported_packages.first
-        if first_supported_package
-          ecosyste_ms_ecosystem = first_supported_package['ecosystem']
-          return purl_to_ecosystem[ecosyste_ms_ecosystem] || ecosyste_ms_ecosystem
+          return ecosystem if ecosystem && Package::ECOSYSTEM_TO_PURL_TYPE.key?(ecosystem)
+          return purl_to_ecosystem[ecosystem] if ecosystem && supported_purl_types.include?(ecosystem)
         end
       end
     rescue => e

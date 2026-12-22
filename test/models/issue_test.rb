@@ -1581,4 +1581,23 @@ class IssueTest < ActiveSupport::TestCase
       assert_equal false, incomplete_pr.enrich_from_github_api
     end
   end
+
+  context 'fetch_ecosystem_from_packages_api' do
+    should "detect the ecosystem from the purl type, not the ecosystem name" do
+      issue = Issue.new(repository: @repository, host: @host)
+      stub_request(:get, "https://packages.ecosyste.ms/api/v1/packages/lookup")
+        .with(query: { "repository_url" => "https://github.com/rails/rails" })
+        .to_return(
+          status: 200,
+          headers: { "Content-Type" => "application/json" },
+          body: [
+            { "ecosystem" => "rubygems", "purl" => "pkg:gem/railties" },
+            { "ecosystem" => "debian", "purl" => "pkg:deb/debian/rails" },
+            { "ecosystem" => "npm", "purl" => "pkg:npm/rails" }
+          ].to_json
+        )
+
+      assert_equal "rubygems", issue.send(:fetch_ecosystem_from_packages_api, "https://github.com/rails/rails")
+    end
+  end
 end
