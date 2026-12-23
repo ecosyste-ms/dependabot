@@ -779,22 +779,13 @@ class Issue < ApplicationRecord
             purl_to_ecosystem[purl_type] = ecosystem
           end
         end
-        supported_purl_types = Package::ECOSYSTEM_TO_PURL_TYPE.values.uniq
 
-        # The packages API returns ecosystem names (e.g. 'rubygems') in the
-        # ecosystem field, not PURL types (e.g. 'gem'), so filter and map on
-        # the type parsed from each package's purl. Fall back to the
-        # ecosystem name when a package has no purl.
-        data.each do |package|
-          purl_type = package['purl']&.match(%r{\Apkg:([^/]+)/})&.[](1)
-          if purl_type && supported_purl_types.include?(purl_type)
-            return purl_to_ecosystem[purl_type]
-          end
-
-          ecosystem = package['ecosystem']
-          return ecosystem if ecosystem && Package::ECOSYSTEM_TO_PURL_TYPE.key?(ecosystem)
-          return purl_to_ecosystem[ecosystem] if ecosystem && supported_purl_types.include?(ecosystem)
-        end
+        # ecosystem holds names like 'rubygems'; the purl carries the type
+        purl_types = data.filter_map { |package| package['purl']&.match(%r{\Apkg:([^/]+)/})&.[](1) }
+        supported = purl_types.select { |purl_type| purl_to_ecosystem.key?(purl_type) }
+        # The Go proxy lists a module for any GitHub repo, so golang only counts when nothing else matches
+        purl_type = supported.find { |type| type != 'golang' } || supported.first
+        return purl_to_ecosystem[purl_type] if purl_type
       end
     rescue => e
       Rails.logger.warn "Failed to fetch ecosystem from packages API for #{repository_url}: #{e.message}"

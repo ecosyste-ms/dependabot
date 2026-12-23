@@ -1599,5 +1599,38 @@ class IssueTest < ActiveSupport::TestCase
 
       assert_equal "rubygems", issue.send(:fetch_ecosystem_from_packages_api, "https://github.com/rails/rails")
     end
+
+    should "prefer another supported ecosystem over go" do
+      issue = Issue.new(repository: @repository, host: @host)
+      stub_request(:get, "https://packages.ecosyste.ms/api/v1/packages/lookup")
+        .with(query: { "repository_url" => "https://github.com/laravel/framework" })
+        .to_return(
+          status: 200,
+          headers: { "Content-Type" => "application/json" },
+          body: [
+            { "ecosystem" => "debian", "purl" => "pkg:deb/debian/php-laravel-framework" },
+            { "ecosystem" => "go", "purl" => "pkg:golang/github.com/laravel/Framework" },
+            { "ecosystem" => "packagist", "purl" => "pkg:composer/laravel/framework" }
+          ].to_json
+        )
+
+      assert_equal "packagist", issue.send(:fetch_ecosystem_from_packages_api, "https://github.com/laravel/framework")
+    end
+
+    should "detect go when it is the only supported ecosystem" do
+      issue = Issue.new(repository: @repository, host: @host)
+      stub_request(:get, "https://packages.ecosyste.ms/api/v1/packages/lookup")
+        .with(query: { "repository_url" => "https://github.com/gin-gonic/gin" })
+        .to_return(
+          status: 200,
+          headers: { "Content-Type" => "application/json" },
+          body: [
+            { "ecosystem" => "debian", "purl" => "pkg:deb/debian/golang-github-gin-gonic-gin" },
+            { "ecosystem" => "go", "purl" => "pkg:golang/github.com/gin-gonic/gin" }
+          ].to_json
+        )
+
+      assert_equal "go", issue.send(:fetch_ecosystem_from_packages_api, "https://github.com/gin-gonic/gin")
+    end
   end
 end
