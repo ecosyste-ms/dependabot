@@ -779,20 +779,13 @@ class Issue < ApplicationRecord
             purl_to_ecosystem[purl_type] = ecosystem
           end
         end
-        supported_purl_types = Package::ECOSYSTEM_TO_PURL_TYPE.values.uniq
-        
-        # Filter packages to only include Dependabot-supported ecosystems
-        supported_packages = data.select do |package|
-          ecosystem = package['ecosystem']
-          ecosystem && supported_purl_types.include?(ecosystem)
-        end
-        
-        # Return the Dependabot ecosystem name for the first supported package
-        first_supported_package = supported_packages.first
-        if first_supported_package
-          ecosyste_ms_ecosystem = first_supported_package['ecosystem']
-          return purl_to_ecosystem[ecosyste_ms_ecosystem] || ecosyste_ms_ecosystem
-        end
+
+        # ecosystem holds names like 'rubygems'; the purl carries the type
+        purl_types = data.filter_map { |package| package['purl']&.match(%r{\Apkg:([^/]+)/})&.[](1) }
+        supported = purl_types.select { |purl_type| purl_to_ecosystem.key?(purl_type) }
+        # The Go proxy lists a module for any GitHub repo, so golang only counts when nothing else matches
+        purl_type = supported.find { |type| type != 'golang' } || supported.first
+        return purl_to_ecosystem[purl_type] if purl_type
       end
     rescue => e
       Rails.logger.warn "Failed to fetch ecosystem from packages API for #{repository_url}: #{e.message}"
