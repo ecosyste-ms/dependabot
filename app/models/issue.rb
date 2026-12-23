@@ -765,7 +765,7 @@ class Issue < ApplicationRecord
       # URL encode the repository URL parameter
       encoded_url = CGI.escape(repository_url)
       
-      response = Faraday.get("https://packages.ecosyste.ms/api/v1/packages/lookup?repository_url=#{encoded_url}")
+      response = Faraday.get("https://packages.ecosyste.ms/api/v1/packages/lookup?repository_url=#{encoded_url}&compact=true")
       
       if response.success?
         data = JSON.parse(response.body)

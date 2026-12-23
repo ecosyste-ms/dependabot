@@ -1586,7 +1586,7 @@ class IssueTest < ActiveSupport::TestCase
     should "detect the ecosystem from the purl type, not the ecosystem name" do
       issue = Issue.new(repository: @repository, host: @host)
       stub_request(:get, "https://packages.ecosyste.ms/api/v1/packages/lookup")
-        .with(query: { "repository_url" => "https://github.com/rails/rails" })
+        .with(query: { "repository_url" => "https://github.com/rails/rails", "compact" => "true" })
         .to_return(
           status: 200,
           headers: { "Content-Type" => "application/json" },
@@ -1603,7 +1603,7 @@ class IssueTest < ActiveSupport::TestCase
     should "prefer another supported ecosystem over go" do
       issue = Issue.new(repository: @repository, host: @host)
       stub_request(:get, "https://packages.ecosyste.ms/api/v1/packages/lookup")
-        .with(query: { "repository_url" => "https://github.com/laravel/framework" })
+        .with(query: { "repository_url" => "https://github.com/laravel/framework", "compact" => "true" })
         .to_return(
           status: 200,
           headers: { "Content-Type" => "application/json" },
@@ -1620,7 +1620,7 @@ class IssueTest < ActiveSupport::TestCase
     should "detect go when it is the only supported ecosystem" do
       issue = Issue.new(repository: @repository, host: @host)
       stub_request(:get, "https://packages.ecosyste.ms/api/v1/packages/lookup")
-        .with(query: { "repository_url" => "https://github.com/gin-gonic/gin" })
+        .with(query: { "repository_url" => "https://github.com/gin-gonic/gin", "compact" => "true" })
         .to_return(
           status: 200,
           headers: { "Content-Type" => "application/json" },
