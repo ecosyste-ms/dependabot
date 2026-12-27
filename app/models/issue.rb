@@ -161,12 +161,12 @@ class Issue < ApplicationRecord
     host.host_instance.issue_url(repository, self)
   end
 
-  def parse_dependabot_metadata
+  def parse_dependabot_metadata(fallback_ecosystem: nil)
     # Return nil if we don't have enough data to parse
     return nil if title.blank?
 
     ecosystem = DEPENDABOT_ECOSYSTEMS.keys & labels.map(&:downcase)
-    inferred_ecosystem = DEPENDABOT_ECOSYSTEMS[ecosystem.first]
+    inferred_ecosystem = DEPENDABOT_ECOSYSTEMS[ecosystem.first] || fallback_ecosystem
 
     # Try requirement update formats first (before generic "from X to Y" pattern)
     if title.include?(" requirement ")
@@ -546,6 +546,41 @@ class Issue < ApplicationRecord
     end
     
     packages.uniq { |p| p[:name] }
+  end
+
+  def repair_npm_links(apply:)
+    links = issue_packages.includes(:package).to_a
+    return unless links.all? { |link| link.package.ecosystem == "npm" }
+
+    bad, good = links.partition { |link| link.package.name.match?(Package::INVALID_NPM_NAME) }
+    return if bad.empty?
+
+    metadata = parse_dependabot_metadata(fallback_ecosystem: "npm")
+    return unless metadata && metadata[:ecosystem] == "npm"
+
+    return unless metadata[:group_name] || title.include?(" and ")
+
+    names = metadata[:packages].pluck(:name)
+    return if names.empty? || names.uniq != names
+    return if names.any? { |name| !name.match?(%r{\A(?:@[a-zA-Z0-9._~-]+/)?[a-zA-Z0-9][a-zA-Z0-9._~-]*\z}) }
+    return if metadata[:update_count] && names.size != metadata[:update_count]
+
+    existing = good.map { |link| link.package.name }
+    return unless (existing - names).empty?
+
+    additions = names - existing
+    return if additions.empty?
+
+    if apply
+      missing = metadata[:packages].select { |entry| additions.include?(entry[:name]) }
+      create_package_associations(metadata.merge(packages: missing))
+      saved = packages.where(ecosystem: "npm", name: additions).count
+      raise "Incomplete repair for issue #{id}" unless saved == additions.size
+
+      bad.each(&:destroy!)
+      update_column(:dependency_metadata, metadata)
+    end
+    { add: additions, remove: bad.map { |link| link.package.name } }
   end
 
   def update_dependabot_metadata
