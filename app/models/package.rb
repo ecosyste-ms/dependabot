@@ -2,6 +2,8 @@ class Package < ApplicationRecord
   has_many :issue_packages, dependent: :destroy
   has_many :issues, through: :issue_packages
   
+  INVALID_NPM_NAME = /[[:space:],`]/
+  validates :name, format: { without: INVALID_NPM_NAME }, if: -> { ecosystem == "npm" }, on: :create
   validates :name, presence: true
   validates :ecosystem, presence: true, inclusion: { in: -> { Issue::DEPENDABOT_ECOSYSTEMS.values.uniq }, message: "must be a supported Dependabot ecosystem" }
   validates :name, uniqueness: { scope: :ecosystem }
@@ -14,6 +16,7 @@ class Package < ApplicationRecord
   def self.enqueue_stale_for_sync(limit: 1000)
     stale_package_ids = without_metadata
                           .or(where(updated_at: ..1.week.ago))
+                          .where("ecosystem != 'npm' OR name !~ ?", INVALID_NPM_NAME.source)
                           .order(Arel.sql('RANDOM()'))
                           .limit(limit)
                           .pluck(:id)
@@ -75,6 +78,7 @@ class Package < ApplicationRecord
   end
   
   def fetch_metadata_from_ecosyste_ms
+    return {} if ecosystem == "npm" && name.match?(INVALID_NPM_NAME)
     return metadata if metadata.present? && metadata != {}
     
     purl_encoded = CGI.escape(purl)
