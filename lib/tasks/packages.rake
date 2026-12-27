@@ -114,4 +114,9 @@ namespace :packages do
     puts "\nUnique repositories counts update complete!"
     puts "Total packages processed: #{processed_count}"
   end
+
+  desc "Preview malformed npm package links or repair them with APPLY=1"
+  task repair_npm_links: :environment do
+    NpmPackageRepair.run(apply: ENV["APPLY"] == "1")
+  end
 end

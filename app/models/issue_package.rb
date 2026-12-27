@@ -4,6 +4,8 @@ class IssuePackage < ApplicationRecord
   
   validates :issue_id, uniqueness: { scope: :package_id }
   
+  attr_accessor :recount_package_ids
+
   after_create :update_package_unique_repositories_counts
   after_destroy :update_package_unique_repositories_counts
   
@@ -38,6 +40,10 @@ class IssuePackage < ApplicationRecord
   private
   
   def update_package_unique_repositories_counts
-    package.update_unique_repositories_counts!
+    if recount_package_ids
+      recount_package_ids << package_id
+    else
+      package.update_unique_repositories_counts!
+    end
   end
 end

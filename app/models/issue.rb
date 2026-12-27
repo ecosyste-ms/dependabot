@@ -161,12 +161,12 @@ class Issue < ApplicationRecord
     host.host_instance.issue_url(repository, self)
   end
 
-  def parse_dependabot_metadata
+  def parse_dependabot_metadata(fallback_ecosystem: nil)
     # Return nil if we don't have enough data to parse
     return nil if title.blank?
 
     ecosystem = DEPENDABOT_ECOSYSTEMS.keys & labels.map(&:downcase)
-    inferred_ecosystem = DEPENDABOT_ECOSYSTEMS[ecosystem.first]
+    inferred_ecosystem = DEPENDABOT_ECOSYSTEMS[ecosystem.first] || fallback_ecosystem
 
     # Try requirement update formats first (before generic "from X to Y" pattern)
     if title.include?(" requirement ")
@@ -548,6 +548,65 @@ class Issue < ApplicationRecord
     packages.uniq { |p| p[:name] }
   end
 
+  def repair_npm_links(apply:, recount:)
+    links = issue_packages.includes(:package).to_a
+    return { skip: :mixed_ecosystems } unless links.all? { |link| link.package.ecosystem == "npm" }
+
+    bad, good = links.partition { |link| link.package.name.match?(Package::INVALID_NPM_NAME) }
+    return { skip: :already_repaired } if bad.empty?
+
+    metadata = parse_dependabot_metadata(fallback_ecosystem: "npm")
+    return { skip: :unparsed } unless metadata
+    return { skip: :wrong_ecosystem } unless metadata[:ecosystem] == "npm"
+
+    names = metadata[:packages].pluck(:name)
+    removed = bad.map { |link| link.package.name }
+    reason = npm_repair_skip_reason(metadata, names, removed)
+    return { skip: reason } if reason
+
+    existing = good.map { |link| link.package.name }
+    return { skip: :missing_valid_link } unless (existing - names).empty?
+
+    additions = names - existing
+    return { skip: :no_additions } if additions.empty?
+
+    if apply
+      missing = metadata[:packages].select { |entry| additions.include?(entry[:name]) }
+      create_package_associations(metadata.merge(packages: missing), recount: recount)
+      saved = packages.where(ecosystem: "npm", name: additions).count
+      raise "Incomplete repair for issue #{id}" unless saved == additions.size
+
+      bad.each do |link|
+        link.recount_package_ids = recount
+        link.destroy!
+      end
+      update_column(:dependency_metadata, metadata)
+    end
+    { add: additions, remove: removed }
+  end
+
+  def npm_repair_skip_reason(metadata, names, removed)
+    return :duplicate_names if names.uniq != names
+    return :invalid_name if names.any? do |name|
+      !name.match?(%r{\A(?:@[a-zA-Z0-9._~-]+/)?[a-zA-Z0-9][a-zA-Z0-9._~-]*\z}) ||
+        name.match?(/\Av?\d+(?:\.\d+)+(?:[-+].*)?\z/i)
+    end
+
+    if metadata[:group_name]
+      return :incomplete_group unless names.size == metadata[:update_count]
+      versions = metadata[:packages].flat_map { |entry| [entry[:old_version], entry[:new_version]] }
+      return :unmatched_group_value unless removed.all? { |value| versions.include?(value.delete('`')) }
+    else
+      return :ambiguous_title unless names.size >= 2 && title.include?(" and ") && !title.match?(/ from .+ to /i)
+
+      removed.each do |value|
+        tokens = value.sub(/\A.*?\b(?:bump|remove|update|upgrade)s?\s+/i, "").split(/[,\s`]+/).without("and", "")
+        return :unmatched_names if tokens.empty? || (tokens - names).any?
+      end
+    end
+    nil
+  end
+
   def update_dependabot_metadata
     metadata = parse_dependabot_metadata
     affected_package_ids = if metadata.present?
@@ -619,7 +678,7 @@ class Issue < ApplicationRecord
     end
   end
   
-  def create_package_associations(metadata)
+  def create_package_associations(metadata, recount: nil)
     return [] unless metadata[:ecosystem] && metadata[:packages]
     
     affected_package_ids = []
@@ -655,6 +714,7 @@ class Issue < ApplicationRecord
       begin
         # Try to create the association
         issue_package = issue_packages.create!(
+          recount_package_ids: recount,
           package: package,
           old_version: package_data[:old_version],
           new_version: package_data[:new_version],
