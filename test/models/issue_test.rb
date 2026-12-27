@@ -188,6 +188,30 @@ class IssueTest < ActiveSupport::TestCase
     assert_nil metadata[:path]
   end
 
+  test "separates package lists after a custom prefix" do
+    issue = create_dependabot_issue("[build ci] Bump form-data, node-sass, and @scope/loader in /web")
+    metadata = issue.parse_dependabot_metadata
+    assert_equal %w[form-data node-sass @scope/loader], metadata[:packages].pluck(:name)
+    assert_equal "/web", metadata[:path]
+
+    issue.title = "Bump form-data, node-sass and sass-loader"
+    assert_equal %w[form-data node-sass sass-loader], issue.parse_dependabot_metadata[:packages].pluck(:name)
+  end
+
+  test "keeps group update versions in their own rows after a commit pin" do
+    body = <<~BODY
+      | Package | From | To |
+      | --- | --- | --- |
+      | @fortawesome/react-fontawesome | ``0a6f97d`` | ``c942c6a`` |
+      | @vitejs/plugin-react | `4.7.0` | `5.0.2` |
+      | vite | `7.1.2` | `7.1.4` |
+    BODY
+    issue = create_dependabot_issue_with_body("Bump the frontend-deps group with 3 updates", body)
+    packages = issue.parse_dependabot_metadata[:packages]
+    assert_equal %w[@fortawesome/react-fontawesome @vitejs/plugin-react vite], packages.pluck(:name)
+    assert_equal %w[c942c6a 5.0.2 7.1.4], packages.pluck(:new_version)
+  end
+
   test "parses multiple packages" do
     issue = create_dependabot_issue("Bump webpack-dev-server and @angular-devkit/build-angular")
     metadata = issue.parse_dependabot_metadata

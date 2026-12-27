@@ -259,11 +259,11 @@ class Issue < ApplicationRecord
     end
     
     # Try multiple packages format: "Bump package1 and package2"
-    multi_match = title.match(/^(?<prefix>.+?)(?:\s+|:\s+)(?:bump\s+)?(?<package_names>.+?)(?: in (?<path>.+))?$/)
-    
+    multi_match = title.match(/\A(?<prefix>.*?\b(?:bump|remove|update))\s+(?<package_names>.+?)(?: in (?<path>.+))?\z/i)
+
     if multi_match && multi_match[:package_names].include?(' and ')
-      package_names = multi_match[:package_names].split(' and ').map(&:strip)
-      
+      package_names = multi_match[:package_names].split(/,\s+(?:and\s+)?|\s+and\s+/)
+
       # Parse version information from body if available
       packages = package_names.map do |name|
         package_data = { name: name }
@@ -441,21 +441,17 @@ class Issue < ApplicationRecord
     if table_match
       table_content = table_match[1]
       
-      # Parse each row of the table (skip header separator row)
-      table_content.scan(/\|\s*(.+?)\s*\|\s*`?([^|`]+)`?\s*\|\s*`?([^|`]+)`?\s*\|/) do |package_cell, from_version, to_version|
-        # Skip header separator row (contains --- | --- | ---)
-        next if package_cell.strip.match?(/^-+$/)
-        # Extract package name from markdown link or plain text
-        package_name = if package_cell.include?('[')
-          # Extract from [package-name](url) format
-          full_name = package_cell.match(/\[([^\]]+)\]/)[1]
-          # For Python packages, remove extras and clean up spaces
-          full_name.split('[').first.strip.gsub(/\s+/, '')
-        else
-          # Plain text package name, also handle extras and spaces
-          package_cell.strip.split('[').first.strip.gsub(/\s+/, '')
-        end
-        
+      table_content.each_line do |line|
+        cells = line.strip.split('|', -1)
+        next unless cells.size == 5 && cells.first.empty? && cells.last.empty?
+
+        package_cell, from_version, to_version = cells[1..3].map { |cell| cell.strip.gsub(/\A`+|`+\z/, '') }
+        next if package_cell.match?(/\A:?-+:?\z/)
+
+        full_name = package_cell[/\A\[(.+?)\]\(/, 1] || package_cell
+        package_name = full_name.split('[').first.to_s.gsub(/\s+/, '')
+        next if package_name.empty?
+
         repo_url = extract_repo_url_for_package(package_name)
         package_data = {
           name: package_name,

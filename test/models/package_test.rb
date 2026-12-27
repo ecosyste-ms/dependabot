@@ -1,6 +1,22 @@
 require "test_helper"
 
 class PackageTest < ActiveSupport::TestCase
+  test "malformed npm names skip creation, stale sync and already queued lookups" do
+    names = ["Bump jsonwebtoken", "form-data,node-sass", "`5.0.2`"]
+    names.each { |name| assert_not Package.new(ecosystem: "npm", name: name).valid? }
+    Package.insert_all!(names.map { |name| { ecosystem: "npm", name: name } })
+    valid = Package.create!(ecosystem: "npm", name: "@scope/loader")
+    invalid = Package.where(name: names).ids
+    SyncPackageWorker.clear
+    Package.enqueue_stale_for_sync
+    queued = SyncPackageWorker.jobs.flat_map { |job| job["args"] }
+    assert_includes queued, valid.id
+    assert_empty queued & invalid
+    invalid.each { |id| SyncPackageWorker.new.perform(id) }
+  ensure
+    SyncPackageWorker.clear
+  end
+
   test "should validate ecosystem is supported by Dependabot" do
     # Valid ecosystem should pass
     package = Package.new(name: "test-package", ecosystem: "npm")
