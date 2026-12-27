@@ -212,6 +212,34 @@ class IssueTest < ActiveSupport::TestCase
     assert_equal %w[c942c6a 5.0.2 7.1.4], packages.pluck(:new_version)
   end
 
+  test "keeps both names with plural verbs or a prefix alone" do
+    ["Bumps", "Updates", "Upgrade", "deps:"].each do |prefix|
+      issue = create_dependabot_issue_with_body("#{prefix} alpha and beta", "Updates `beta` from 1 to 2")
+      assert_equal %w[alpha beta], issue.parse_dependabot_metadata[:packages].pluck(:name), prefix
+    end
+  end
+
+  test "splits compact lists and strips trailing whitespace" do
+    issue = create_dependabot_issue("Bumps alpha,beta and gamma ")
+    assert_equal %w[alpha beta gamma], issue.parse_dependabot_metadata[:packages].pluck(:name)
+  end
+
+  test "keeps the conventional prefix separate from the final update verb" do
+    issue = create_dependabot_issue("chore(deps): bump alpha and beta")
+    assert_equal "chore(deps)", issue.parse_dependabot_metadata[:prefix]
+
+    issue.title = "chore: update deps - bump alpha and beta"
+    assert_equal %w[alpha beta], issue.parse_dependabot_metadata[:packages].pluck(:name)
+  end
+
+  test "imports valid npm associations alongside a malformed name" do
+    issue = create_dependabot_issue("Bump alpha, `5.0.2` and @scope/beta")
+    issue.labels = ["javascript"]
+    assert Import.save_issue_with_metadata(issue)
+    assert_equal %w[@scope/beta alpha], issue.reload.packages.pluck(:name).sort
+    assert_not Package.exists?(ecosystem: "npm", name: "`5.0.2`")
+  end
+
   test "parses multiple packages" do
     issue = create_dependabot_issue("Bump webpack-dev-server and @angular-devkit/build-angular")
     metadata = issue.parse_dependabot_metadata

@@ -259,10 +259,12 @@ class Issue < ApplicationRecord
     end
     
     # Try multiple packages format: "Bump package1 and package2"
-    multi_match = title.match(/\A(?<prefix>.*?\b(?:bump|remove|update))\s+(?<package_names>.+?)(?: in (?<path>.+))?\z/i)
-
-    if multi_match && multi_match[:package_names].include?(' and ')
-      package_names = multi_match[:package_names].split(/,\s+(?:and\s+)?|\s+and\s+/)
+    list, _, path = title.strip.partition(" in ")
+    if list.include?(" and ")
+      package_names = list.split(/,\s*(?:and\s+)?|\s+and\s+/).map(&:strip)
+      prefix, _, first_name = package_names.first.rpartition(/\s+/)
+      package_names[0] = first_name
+      prefix = prefix.sub(/\s+(?:bump|remove|update|upgrade)s?\z/i, "").delete_suffix(":")
 
       # Parse version information from body if available
       packages = package_names.map do |name|
@@ -293,10 +295,10 @@ class Issue < ApplicationRecord
       end
       
       return {
-        prefix: multi_match[:prefix],
+        prefix: prefix,
         packages: packages,
-        path: multi_match[:path],
-        ecosystem: infer_ecosystem_from_path(multi_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_urls(packages),
+        path: path.presence,
+        ecosystem: infer_ecosystem_from_path(path.presence, inferred_ecosystem) || discover_ecosystem_from_repository_urls(packages),
       }
     end
     
