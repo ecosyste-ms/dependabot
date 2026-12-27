@@ -11,7 +11,7 @@ class Package < ApplicationRecord
   scope :by_ecosystem, ->(ecosystem) { where(ecosystem: ecosystem) }
   scope :without_metadata, -> { where("LENGTH(metadata::text) = 2") }
   
-  after_create :sync_async
+  after_create_commit :sync_async
   
   def self.enqueue_stale_for_sync(limit: 1000)
     stale_package_ids = without_metadata
