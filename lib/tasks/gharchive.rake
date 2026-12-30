@@ -26,7 +26,15 @@ namespace :gharchive do
     # Retry any failed imports from the past 24 hours
     failed_imports = Import.failed_imports_last_24_hours
     failed_imports.each do |import|
+      if import.source == :opendigger
+        next unless ENV['OPENDIGGER_ENABLED'] == 'true' && import.created_at >= 24.hours.ago
+      end
+
       import.retry!
+    end
+
+    if ENV['OPENDIGGER_ENABLED'] == 'true'
+      Import.import_hour(end_time - 2.hours, source: :opendigger)
     end
   end
 
