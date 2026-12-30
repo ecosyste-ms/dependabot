@@ -1,5 +1,6 @@
 <% @meta_title = "#{@repository.full_name}##{@issue.number}: #{@issue.title}" %>
-<% @meta_description = "Dependabot pull request #{@issue.number} for #{@repository.full_name}. #{@issue.packages.any? ? "Updates #{@issue.packages.map(&:name).join(', ')} packages." : "Dependency update for better security and performance."}" %>
+<% package_names = @issue.issue_packages.map { |entry| entry.package.name } %>
+<% @meta_description = "Dependabot pull request #{@issue.number} for #{@repository.full_name}. #{package_names.any? ? "Updates #{package_names.join(', ')} packages." : "Dependency update for better security and performance."}" %>
 
 <div class="container-sm">
   <nav aria-label="breadcrumb">
@@ -224,7 +225,7 @@
       <% end %>
 
       <!-- Package Dependencies -->
-      <% if @issue.packages.any? %>
+      <% if @issue.issue_packages.any? %>
         <div class="card mb-4">
           <div class="card-header">
             <h5 class="mb-0">
@@ -233,7 +234,7 @@
             </h5>
           </div>
           <div class="card-body">
-            <% @issue.issue_packages.includes(:package).each do |issue_package| %>
+            <% @issue.issue_packages.each do |issue_package| %>
               <div class="border rounded p-3 mb-3">
                 <div class="row">
                   <div class="col-md-6 mb-2">

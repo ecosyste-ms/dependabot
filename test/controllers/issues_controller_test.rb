@@ -1,6 +1,24 @@
 require 'test_helper'
 
 class IssuesControllerTest < ActionDispatch::IntegrationTest
+  test "loads packages once for the description and dependency links" do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repository = host.repositories.create!(full_name: 'owner/project')
+    issue = repository.issues.create!(host: host, number: 1, uuid: '123', title: 'Update dependencies', pull_request: true, state: 'open', user: 'dependabot[bot]')
+    %w[lodash semver].each do |name|
+      issue.issue_packages.create!(package: Package.create!(ecosystem: 'npm', name: name))
+    end
+
+    assert_queries_match(/FROM "packages"/, count: 1) do
+      get host_repository_issue_path(host, repository, issue)
+    end
+    assert_response :success
+    %w[lodash semver].each do |name|
+      assert_select "meta[name=description][content*=?]", name
+      assert_select "a[href=?] code", show_packages_path('npm', name), text: name
+    end
+  end
+
   test "should show issue with markdown rendered body" do
     host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
     repository = Repository.create!(host: host, full_name: 'owner/example-project')

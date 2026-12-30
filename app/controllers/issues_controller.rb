@@ -14,6 +14,6 @@ class IssuesController < ApplicationController
 
   def show
     @repository = @host.repositories.find_by!('lower(full_name) = ?', params[:repository_id].downcase)
-    @issue = @repository.issues.find_by!(number: params[:id])
+    @issue = @repository.issues.preload(issue_packages: :package).find_by!(number: params[:id])
   end
 end
