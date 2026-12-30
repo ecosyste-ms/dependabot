@@ -8,6 +8,7 @@ WORKDIR $APP_ROOT
 # * Install Ruby dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    libclang-dev \
     git \
     nodejs \
     libpq-dev \
