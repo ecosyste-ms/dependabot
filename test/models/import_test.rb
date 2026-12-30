@@ -34,6 +34,48 @@ class ImportTest < ActiveSupport::TestCase
     assert_requested :get, url, times: 1
   end
 
+  test "retrying a failed OpenDigger import restores the PR and its package links" do
+    hour = Time.utc(2026, 12, 30, 5)
+    stub_request(:get, 'https://gharchive.open-digger.net/2026-12-30-5.json.gz')
+      .to_return(body: Zlib.gzip(package_event(hour)))
+    Package.any_instance.stubs(:update_unique_repositories_counts!).raises(ActiveRecord::Deadlocked)
+    result = Import.import_hour(hour, source: :opendigger)
+    assert_not result[:success]
+    assert_empty Issue.all
+    assert_empty IssuePackage.all
+
+    Package.any_instance.unstub(:update_unique_repositories_counts!)
+    assert Import.sole.retry![:success]
+    assert_equal ['alpha'], Issue.sole.packages.pluck(:name)
+    assert Import.sole.success?
+  end
+
+  test "a concurrent duplicate package link does not abort the remaining links" do
+    hour = Time.utc(2026, 12, 30, 5)
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(package_event(hour)))
+    assert Import.import_hour(hour)[:success]
+    assert_equal ['alpha'], Issue.sole.packages.pluck(:name)
+
+    # Simulate the other insert winning after the uniqueness check.
+    IssuePackage.any_instance.stubs(:valid?).returns(true)
+    later = hour + 1.hour
+    stub_request(:get, Import.url_for(later)).to_return(body: Zlib.gzip(package_event(later, 'Bump alpha and beta')))
+    result = Import.import_hour(later)
+    assert result[:success], result[:error]
+    assert_equal %w[alpha beta], Issue.sole.packages.order(:name).pluck(:name)
+  end
+
+  def package_event(time, title = 'Bump alpha from 1.0.0 to 2.0.0')
+    {
+      type: 'IssueCommentEvent', repo: { name: 'org/project' },
+      payload: { action: 'created', issue: {
+        id: 42, number: 12, user: { login: 'dependabot[bot]' }, title: title,
+        state: 'open', created_at: '2026-12-30T04:00:00Z', updated_at: time.iso8601,
+        labels: [{ name: 'javascript' }], pull_request: { merged_at: nil }
+      } }
+    }.to_json
+  end
+
   test "sparse lifecycle events distinguish merges, closures and reopens" do
     hour = Time.utc(2026, 12, 30, 5)
     events = %w[merged closed closed reopened].each_with_index.map do |action, index|

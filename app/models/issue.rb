@@ -688,10 +688,9 @@ class Issue < ApplicationRecord
       
       # Find or create the package with proper race condition handling
       begin
-        package = Package.find_or_create_by!(
-          name: package_data[:name], 
-          ecosystem: metadata[:ecosystem]
-        )
+        package = Package.transaction(requires_new: true) do
+          Package.find_or_create_by!(name: package_data[:name], ecosystem: metadata[:ecosystem])
+        end
       rescue ActiveRecord::RecordNotUnique
         # Handle race condition - another process created the package between find and create
         package = Package.find_by(name: package_data[:name], ecosystem: metadata[:ecosystem])
@@ -712,16 +711,17 @@ class Issue < ApplicationRecord
       end
       
       begin
-        # Try to create the association
-        issue_package = issue_packages.create!(
-          recount_package_ids: recount,
-          package: package,
-          old_version: package_data[:old_version],
-          new_version: package_data[:new_version],
-          path: metadata[:path],
-          update_type: update_type,
-          pr_created_at: created_at
-        )
+        IssuePackage.transaction(requires_new: true) do
+          issue_packages.create!(
+            recount_package_ids: recount,
+            package: package,
+            old_version: package_data[:old_version],
+            new_version: package_data[:new_version],
+            path: metadata[:path],
+            update_type: update_type,
+            pr_created_at: created_at
+          )
+        end
         affected_package_ids << package.id
       rescue ActiveRecord::RecordNotUnique, PG::UniqueViolation
         # Handle race condition - association already exists, skip it

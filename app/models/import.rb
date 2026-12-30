@@ -270,15 +270,15 @@ class Import < ApplicationRecord
     issue.time_to_close = issue.closed_at && issue.created_at && issue.closed_at - issue.created_at
     
     begin
-      if issue.save(touch: false)
-        affected_package_ids = issue.update_dependabot_metadata
-        if stats && affected_package_ids.any?
-          stats[:affected_package_ids].merge(affected_package_ids)
-        end
-        true
-      else
-        false
+      affected_package_ids = Issue.transaction(requires_new: true) do
+        raise ActiveRecord::Rollback unless issue.save(touch: false)
+
+        issue.update_dependabot_metadata
       end
+      return false unless affected_package_ids
+
+      stats[:affected_package_ids].merge(affected_package_ids) if stats
+      true
     rescue ActiveRecord::RecordNotUnique, PG::UniqueViolation => e
       # Handle unique constraint violations
       if e.message.include?('index_issues_on_repository_id_and_number_unique')
