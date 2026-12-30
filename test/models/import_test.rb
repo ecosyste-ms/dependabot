@@ -5,6 +5,117 @@ class ImportTest < ActiveSupport::TestCase
     @host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
   end
 
+  test "OpenDigger combines sparse events and comment snapshots by repository and number" do
+    hour = Time.utc(2026, 12, 30, 5)
+    Import.create!(filename: Import.filename_for(hour), success: true)
+    opened = {
+      type: 'PullRequestEvent', repo: { name: 'Org/project' }, created_at: hour.iso8601,
+      payload: { action: 'opened', pull_request: { id: 13, number: 12, head: { ref: 'dependabot/npm/a' } } }
+    }
+    comment = {
+      type: 'IssueCommentEvent', repo: { name: 'org/project' },
+      payload: { action: 'created', issue: {
+        id: 42, number: 12, user: { login: 'dependabot[bot]' }, title: 'Bump alpha from 1 to 2',
+        state: 'closed', created_at: hour.iso8601, updated_at: (hour + 10.minutes).iso8601,
+        closed_at: (hour + 9.minutes).iso8601, pull_request: { merged_at: (hour + 9.minutes).iso8601 }
+      } }
+    }
+    body = Zlib.gzip([opened, comment, opened].map(&:to_json).join("\n"))
+    url = 'https://gharchive.open-digger.net/2026-12-30-5.json.gz'
+    stub_request(:get, url).to_return(body: body)
+    assert Import.import_hour(hour, source: :opendigger)[:success]
+    issue = Issue.sole
+    assert_equal '13', issue.uuid
+    assert_equal 'Bump alpha from 1 to 2', issue.title
+    assert_equal 'closed', issue.state
+    assert_equal hour + 9.minutes, issue.merged_at
+    assert_equal hour + 10.minutes, issue.updated_at
+    assert Import.import_hour(hour, source: :opendigger)[:skipped]
+    assert_requested :get, url, times: 1
+  end
+
+  test "retrying a failed OpenDigger import restores the PR and its package links" do
+    hour = Time.utc(2026, 12, 30, 5)
+    stub_request(:get, 'https://gharchive.open-digger.net/2026-12-30-5.json.gz')
+      .to_return(body: Zlib.gzip(package_event(hour)))
+    Package.any_instance.stubs(:update_unique_repositories_counts!).raises(ActiveRecord::Deadlocked)
+    result = Import.import_hour(hour, source: :opendigger)
+    assert_not result[:success]
+    assert_empty Issue.all
+    assert_empty IssuePackage.all
+
+    Package.any_instance.unstub(:update_unique_repositories_counts!)
+    assert Import.sole.retry![:success]
+    assert_equal ['alpha'], Issue.sole.packages.pluck(:name)
+    assert Import.sole.success?
+  end
+
+  test "a concurrent duplicate package link does not abort the remaining links" do
+    hour = Time.utc(2026, 12, 30, 5)
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(package_event(hour)))
+    assert Import.import_hour(hour)[:success]
+    assert_equal ['alpha'], Issue.sole.packages.pluck(:name)
+
+    # Simulate the other insert winning after the uniqueness check.
+    IssuePackage.any_instance.stubs(:valid?).returns(true)
+    later = hour + 1.hour
+    stub_request(:get, Import.url_for(later)).to_return(body: Zlib.gzip(package_event(later, 'Bump alpha and beta')))
+    result = Import.import_hour(later)
+    assert result[:success], result[:error]
+    assert_equal %w[alpha beta], Issue.sole.packages.order(:name).pluck(:name)
+  end
+
+  def package_event(time, title = 'Bump alpha from 1.0.0 to 2.0.0')
+    {
+      type: 'IssueCommentEvent', repo: { name: 'org/project' },
+      payload: { action: 'created', issue: {
+        id: 42, number: 12, user: { login: 'dependabot[bot]' }, title: title,
+        state: 'open', created_at: '2026-12-30T04:00:00Z', updated_at: time.iso8601,
+        labels: [{ name: 'javascript' }], pull_request: { merged_at: nil }
+      } }
+    }.to_json
+  end
+
+  test "sparse lifecycle events distinguish merges, closures and reopens" do
+    hour = Time.utc(2026, 12, 30, 5)
+    events = %w[merged closed closed reopened].each_with_index.map do |action, index|
+      number = [1, 2, 3, 3][index]
+      { type: 'PullRequestEvent', repo: { name: 'org/project' }, created_at: (hour + index.minutes).iso8601,
+        payload: { action: action, pull_request: { id: number, number: number, head: { ref: 'dependabot/npm/a' } } } }
+    end
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(events.map(&:to_json).join("\n")))
+    assert Import.import_hour(hour)[:success]
+    merged, closed, reopened = Issue.order(:number)
+    assert_equal hour, merged.merged_at
+    assert_equal 'closed', merged.state
+    assert_nil closed.merged_at
+    assert_equal hour + 1.minute, closed.closed_at
+    assert_nil reopened.closed_at
+    assert_nil reopened.time_to_close
+    assert_equal 'open', reopened.state
+  end
+
+  test "an older comment fills missing fields without reopening a merged PR" do
+    hour = Time.utc(2026, 12, 30, 5)
+    events = [
+      { type: 'PullRequestEvent', repo: { name: 'org/project' }, created_at: hour.iso8601,
+        payload: { action: 'merged', pull_request: { id: 52, number: 7, head: { ref: 'dependabot/npm/a' } } } },
+      { type: 'IssueCommentEvent', repo: { name: 'Org/project' },
+        payload: { issue: { id: 98, number: 7, user: { login: 'dependabot[bot]' }, state: 'open',
+                            title: 'Update alpha', created_at: (hour - 1.hour).iso8601,
+                            updated_at: (hour - 2.minutes).iso8601, pull_request: { merged_at: nil } } } }
+    ]
+    stub_request(:get, 'https://gharchive.open-digger.net/2026-12-30-5.json.gz')
+      .to_return(body: Zlib.gzip(events.map(&:to_json).join("\n")))
+    assert Import.import_hour(hour, source: :opendigger)[:success]
+    issue = Issue.sole
+    assert_equal 'Update alpha', issue.title
+    assert_equal 'closed', issue.state
+    assert_equal hour, issue.merged_at
+    assert_equal hour, issue.updated_at
+    assert_equal 3600, issue.time_to_close
+  end
+
   test "sanitize_string removes null bytes" do
     # Test the private method through a helper
     assert_equal "helloworld", Import.send(:sanitize_string, "hello\0world")

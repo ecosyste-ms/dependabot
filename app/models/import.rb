@@ -5,112 +5,65 @@ class Import < ApplicationRecord
   
   validates :filename, presence: true, uniqueness: true
   
+  def self.filename_for(time, source: :gharchive)
+    suffix = source == :opendigger ? '.opendigger' : ''
+    "#{time.strftime('%Y-%m-%d')}-#{time.hour}#{suffix}.json.gz"
+  end
+
+  def source
+    filename.end_with?('.opendigger.json.gz') ? :opendigger : :gharchive
+  end
+
   def url
-    "http://data.gharchive.org/#{filename}"
+    base = source == :opendigger ? 'https://gharchive.open-digger.net' : 'http://data.gharchive.org'
+    "#{base}/#{filename.sub('.opendigger.json.gz', '.json.gz')}"
   end
 
   def self.url_for(datetime)
-    filename = "#{datetime.year}-#{datetime.month.to_s.rjust(2, '0')}-#{datetime.day.to_s.rjust(2, '0')}-#{datetime.hour}.json.gz"
-    "http://data.gharchive.org/#{filename}"
+    new(filename: filename_for(datetime)).url
   end
 
   def datetime
-    # Parse filename like "2024-01-01-14.json.gz" to datetime
-    parts = filename.split('.').first.split('-').map(&:to_i)
-    DateTime.new(parts[0], parts[1], parts[2], parts[3])
+    DateTime.strptime(filename.split('.').first, '%Y-%m-%d-%H')
   end
-  
-  def retry!
-    # Clear previous error state
-    update!(
-      success: nil,
-      error_message: nil,
-      **self.class.default_stats.except(:affected_package_ids)
-    )
-    
-    # Retry the import
-    result = self.class.import_hour(datetime)
-    
-    # Update the record with new results
-    if result[:success]
-      update!(
-        imported_at: Time.current,
-        success: true,
-        **result.except(:success)
-      )
-    else
-      update!(
-        imported_at: Time.current,
-        success: false,
-        error_message: result[:error]
-      )
-    end
-    
-    result
-  end
-  
-  def self.already_imported?(datetime)
-    filename = "#{datetime.year}-#{datetime.month.to_s.rjust(2, '0')}-#{datetime.day.to_s.rjust(2, '0')}-#{datetime.hour}.json.gz"
-    exists?(filename: filename)
-  end
-  
-  def self.failed_imports_last_24_hours
-    where(success: false)
-      .where('imported_at >= ?', 24.hours.ago)
-      .order(imported_at: :desc)
-  end
-  
-  def self.import_hour(datetime)
-    filename = "#{datetime.year}-#{datetime.month.to_s.rjust(2, '0')}-#{datetime.day.to_s.rjust(2, '0')}-#{datetime.hour}.json.gz"
-    
-    begin
-      url = "http://data.gharchive.org/#{filename}"
-      uri = URI(url)
-      response = Net::HTTP.get_response(uri)
-      
-      if response.code != '200'
-        error_msg = "HTTP #{response.code}"
-        # Don't record 404s - file doesn't exist yet, will retry later
-        if response.code != '404'
-          create_failed_import(filename, error_msg)
-        end
-        return { success: false, error: error_msg }
-      end
-      
-      # Decompress and process data
-      decompressed_data = Zlib::GzipReader.new(StringIO.new(response.body)).read
-      stats = process_gharchive_data(decompressed_data)
-      
-      # Update package counts for affected packages
-      update_package_counts(stats)
-      
-      # Update merge rates for advisories with issues
-      Advisory.update_merge_rates_for_advisories_with_issues
-      
-      # Record successful import (skip if already exists)
-      unless exists?(filename: filename)
-        # Extract only the database fields (exclude affected_package_ids Set)
-        db_stats = stats.except(:affected_package_ids)
-        create!(
-          filename: filename,
-          imported_at: Time.current,
-          **db_stats,
-          success: true
-        )
-      end
-      
-      { success: true, **stats.except(:affected_package_ids) }
 
-    rescue => e
-      error_details = "#{e.class}: #{e.message}\n\nBacktrace:\n#{e.backtrace.first(15).join("\n")}"
-      Rails.logger.error "Import failed for #{filename}: #{error_details}"
-      # Truncate if too long for database field
-      truncated_error = error_details.length > 5000 ? "#{error_details[0..4900]}...\n[truncated]" : error_details
-      create_failed_import(filename, truncated_error)
-      { success: false, error: e.message }
-    end
+  def retry!
+    self.class.import_hour(datetime, source: source)
   end
-  
+
+  def self.already_imported?(datetime)
+    exists?(filename: filename_for(datetime))
+  end
+
+  def self.failed_imports_last_24_hours
+    where(success: false).where('imported_at >= ?', 24.hours.ago).order(imported_at: :desc)
+  end
+
+  def self.import_hour(datetime, source: :gharchive)
+    import = find_or_initialize_by(filename: filename_for(datetime, source: source))
+    return { success: true, skipped: true } if source == :opendigger && import.success?
+
+    uri = URI(import.url)
+    if source == :opendigger
+      stats = process_events(GithubEventArchive.download(uri))
+    else
+      response = Net::HTTP.get_response(uri)
+      return { success: false, error: 'HTTP 404' } if response.code == '404'
+      response.value
+      stats = Zlib::GzipReader.wrap(StringIO.new(response.body)) { |gzip| process_gharchive_data(gzip) }
+    end
+
+    update_package_counts(stats)
+    Advisory.update_merge_rates_for_advisories_with_issues
+    counts = stats.except(:affected_package_ids)
+    import.update!(**counts, imported_at: Time.current, success: true, error_message: nil)
+    { success: true, **counts }
+  rescue => e
+    Rails.logger.error "Import failed for #{import.filename}: #{e.message}"
+    import.update!(imported_at: Time.current, success: false, error_message: e.message.truncate(5000)) unless import.success?
+    { success: false, error: e.message }
+  end
+
   def self.import_range(start_time, end_time)
     results = {
       total_hours: 0,
@@ -152,82 +105,10 @@ class Import < ApplicationRecord
     results
   end
   
-  private
-
-  # Determine if PR data represents a Dependabot PR
-  # Supports both old format (full data with user field) and new format (minimal data)
-  def self.is_dependabot_pr?(pr_data)
-    # Strategy 1: Check pr_data['user'] (old/normal format)
-    if pr_data['user'] && pr_data['user']['login']
-      return pr_data['user']['login'].include?('dependabot')
-    end
-
-    # Strategy 2: Check branch name (works in both formats)
-    if pr_data['head'] && pr_data['head']['ref']
-      return pr_data['head']['ref'].include?('dependabot')
-    end
-
-    # Strategy 3: Check existing issue in database
-    existing_issue = Issue.find_by(uuid: pr_data['id'])
-    existing_issue&.user&.include?('dependabot')
-  end
-
-  # Extract PR author from PR data, using multiple strategies
-  def self.extract_pr_author(pr_data, event = nil)
-    # Strategy 1: Check pr_data['user'] (old/normal format)
-    if pr_data['user'] && pr_data['user']['login']
-      return pr_data['user']['login']
-    end
-
-    # Strategy 2: Use 'dependabot[bot]' if we identified by branch
-    if pr_data['head'] && pr_data['head']['ref'] && pr_data['head']['ref'].include?('dependabot')
-      return 'dependabot[bot]'
-    end
-
-    # Strategy 3: Check actor from event
-    if event && event['actor'] && event['actor']['login']
-      actor_login = event['actor']['login']
-      return actor_login if actor_login.include?('dependabot')
-    end
-
-    nil
-  end
-
-  def self.find_or_build_issue_by_uuid(repository, uuid)
-    # Find issue globally by UUID first
-    issue = Issue.find_by(uuid: uuid)
-    
-    if issue
-      # If issue exists but belongs to a different repository, return nil
-      if issue.repository_id != repository.id
-        Rails.logger.warn "Issue UUID #{uuid} already exists for repository #{issue.repository_id}, but event is for repository #{repository.id}. Skipping."
-        return nil
-      end
-      # Return the existing issue for this repository
-      issue
-    else
-      # Build new issue for this repository
-      repository.issues.build(uuid: uuid)
-    end
-  end
-  
   def self.sanitize_string(str)
     return nil if str.nil?
     # Remove null bytes that cause PostgreSQL errors
     str.delete("\0")
-  end
-  
-  def self.create_failed_import(filename, error_message)
-    # Only create if one doesn't already exist
-    return if exists?(filename: filename)
-    
-    create!(
-      filename: filename,
-      imported_at: Time.current,
-      **default_stats.except(:affected_package_ids),
-      success: false,
-      error_message: error_message
-    )
   end
   
   def self.default_stats
@@ -256,194 +137,92 @@ class Import < ApplicationRecord
     end
   end
   
+  EVENT_COUNTERS = {
+    'PullRequestEvent' => :pr_count,
+    'IssueCommentEvent' => :comment_count,
+    'PullRequestReviewEvent' => :review_count,
+    'PullRequestReviewCommentEvent' => :review_comment_count,
+    'PullRequestReviewThreadEvent' => :review_thread_count
+  }.freeze
+
   def self.process_gharchive_data(data)
+    process_events(data.each_line.lazy.map { |line| JSON.parse(line) })
+  end
+
+  def self.process_events(events)
     stats = default_stats
-    
-    data.each_line do |line|
-      event = JSON.parse(line.strip)
-      
-      # Only process PR-related events
-      pr_event_types = ['PullRequestEvent', 'IssueCommentEvent', 'PullRequestReviewEvent', 'PullRequestReviewCommentEvent', 'PullRequestReviewThreadEvent']
-      next unless pr_event_types.include?(event['type'])
-      
-      next unless event['repo']
-      repo_name = event['repo']['name']
-      next unless repo_name
-      
-      case event['type']
-      when 'PullRequestEvent'
-        process_pr_event(event, repo_name, stats)
-      when 'IssueCommentEvent'
-        process_comment_event(event, repo_name, stats)
-      when 'PullRequestReviewEvent'
-        process_review_event(event, repo_name, stats)
-      when 'PullRequestReviewCommentEvent'
-        process_review_comment_event(event, repo_name, stats)
-      when 'PullRequestReviewThreadEvent'
-        process_review_thread_event(event, repo_name, stats)
+    events.each do |event|
+      counter = EVENT_COUNTERS[event['type']]
+      next unless counter
+
+      payload = event['payload']
+      next unless payload && event.dig('repo', 'name')
+      next if counter == :pr_count && !%w[opened closed merged synchronize reopened edited].include?(payload['action'])
+
+      data = counter == :comment_count ? payload['issue'] : payload['pull_request']
+      next unless data && data['number'] && data['id']
+      next if counter == :comment_count && !data['pull_request']
+
+      author = data.dig('user', 'login')
+      branch = data.dig('head', 'ref')
+      author ||= 'dependabot[bot]' if branch&.include?('dependabot')
+      if !author && !branch
+        author = Issue.joins(:repository).where(number: data['number'])
+          .where('lower(repositories.full_name) = ?', event['repo']['name'].downcase).pick(:user)
       end
-    end
-    
-    stats
-  end
-  
-  def self.process_pr_event(event, repo_name, stats)
-    allowed_actions = ['opened', 'closed', 'merged', 'synchronize', 'reopened', 'edited']
-    action = event['payload']['action']
-    return unless allowed_actions.include?(action)
+      next unless author&.include?('dependabot')
 
-    pr_data = event['payload']['pull_request']
-    return unless pr_data
-    return unless is_dependabot_pr?(pr_data)
+      stats[:dependabot_count] += 1
+      stats[counter] += 1
+      repository = find_or_create_repository(event['repo']['name'])
+      next unless repository
 
-    stats[:dependabot_count] += 1
-    stats[:pr_count] += 1
-
-    repository = find_or_create_repository(repo_name)
-    return unless repository
-
-    issue = find_or_build_issue_by_uuid(repository, pr_data['id'])
-    return unless issue
-
-    # Skip if this is an older event (only applicable when we have timestamp data - old format)
-    if issue.persisted? && issue.updated_at && pr_data['updated_at']
-      event_time = Time.parse(pr_data['updated_at'])
-      return if issue.updated_at >= event_time
-    end
-
-    was_new = issue.new_record?
-    pr_author = extract_pr_author(pr_data, event)
-    issue.assign_attributes(map_github_pr_data(pr_data, repository, pr_author))
-
-    if save_issue_with_metadata(issue, stats)
-      if was_new
-        stats[:created_count] += 1
-      else
-        stats[:updated_count] += 1
-      end
-    end
-  end
-  
-  def self.process_comment_event(event, repo_name, stats)
-    payload = event['payload']
-    return unless payload && payload['issue']
-
-    issue_data = payload['issue']
-    return unless issue_data['pull_request']
-
-    # Determine if this is a Dependabot PR
-    # Check if issue_data has user (should be present in both formats for IssueCommentEvent)
-    return unless issue_data['user']
-
-    pr_author = issue_data['user']['login']
-
-    # Only process comments on Dependabot PRs
-    return unless pr_author&.include?('dependabot')
-
-    stats[:dependabot_count] += 1
-
-    repository = find_or_create_repository(repo_name)
-    return unless repository
-
-    issue = find_or_build_issue_by_uuid(repository, issue_data['id'])
-    return unless issue
-
-    if issue.persisted?
-      issue.update(comments_count: issue_data['comments'])
-      stats[:comment_count] += 1
-    else
-      issue.assign_attributes(map_github_pr_data(issue_data, repository))
+      # Comments carry the issue ID, while pull events carry the pull ID.
+      issue = repository.issues.find_or_initialize_by(number: data['number'])
+      fresh = issue.new_record?
+      issue.uuid = data['id'] if fresh
+      apply_event(issue, event, data, repository, author)
+      next unless issue.changed?
 
       if save_issue_with_metadata(issue, stats)
-        stats[:created_count] += 1
-        stats[:comment_count] += 1
+        stats[fresh ? :created_count : :updated_count] += 1
       end
     end
+    stats
   end
-  
-  def self.process_review_event(event, repo_name, stats)
-    pr_data = event['payload']['pull_request']
-    return unless pr_data
-    return unless is_dependabot_pr?(pr_data)
 
-    stats[:dependabot_count] += 1
+  def self.apply_event(issue, event, data, repository, author)
+    attrs = map_github_pr_data(data, repository, author)
+    time = attrs[:updated_at] || (Time.iso8601(event['created_at']) if event['created_at'])
+    action = event.dig('payload', 'action') if event['type'] == 'PullRequestEvent'
 
-    repository = find_or_create_repository(repo_name)
-    return unless repository
+    if attrs[:state].nil?
+      case action
+      when 'closed', 'merged'
+        attrs[:state] = 'closed'
+        attrs[:closed_at] = time
+        attrs[:merged_at] = time if action == 'merged'
+      when 'opened', 'reopened'
+        attrs[:state] = 'open'
+        attrs[:created_at] = time if action == 'opened' && time
+      end
+    end
 
-    existing_issue = find_or_build_issue_by_uuid(repository, pr_data['id'])
-    return unless existing_issue
+    if issue.persisted? && (!time || time < issue.updated_at)
+      attrs = attrs.slice(:title, :body, :node_id, :labels, :created_at, :merged_at).select do |key, _|
+        next false if key == :merged_at && issue.state != 'closed'
 
-    if existing_issue.persisted?
-      update_attrs = {}
-      update_attrs[:comments_count] = pr_data['comments'] if pr_data['comments']
-      update_attrs[:updated_at] = Time.parse(pr_data['updated_at']) if pr_data['updated_at']
-      existing_issue.update(update_attrs) if update_attrs.any?
-      stats[:review_count] += 1
+        issue[key].blank? || (key == :created_at && issue.title.blank?)
+      end
     else
-      issue = create_pr_from_data(repository, pr_data)
-      if issue&.persisted?
-        stats[:created_count] += 1
-        stats[:review_count] += 1
-      end
+      attrs[:state] ||= 'open' if issue.new_record?
+      attrs[:closed_at] = nil if attrs[:state] == 'open'
+      attrs[:created_at] ||= time if issue.new_record? && time
+      attrs[:updated_at] = time if time && attrs[:state]
     end
+    issue.assign_attributes(attrs)
   end
 
-  def self.process_review_comment_event(event, repo_name, stats)
-    pr_data = event['payload']['pull_request']
-    return unless pr_data
-    return unless is_dependabot_pr?(pr_data)
-
-    stats[:dependabot_count] += 1
-
-    repository = find_or_create_repository(repo_name)
-    return unless repository
-
-    existing_issue = find_or_build_issue_by_uuid(repository, pr_data['id'])
-    return unless existing_issue
-
-    if existing_issue.persisted?
-      update_attrs = {}
-      update_attrs[:comments_count] = pr_data['comments'] if pr_data['comments']
-      update_attrs[:updated_at] = Time.parse(pr_data['updated_at']) if pr_data['updated_at']
-      existing_issue.update(update_attrs) if update_attrs.any?
-      stats[:review_comment_count] += 1
-    else
-      issue = create_pr_from_data(repository, pr_data)
-      if issue&.persisted?
-        stats[:created_count] += 1
-        stats[:review_comment_count] += 1
-      end
-    end
-  end
-
-  def self.process_review_thread_event(event, repo_name, stats)
-    pr_data = event['payload']['pull_request']
-    return unless pr_data
-    return unless is_dependabot_pr?(pr_data)
-
-    stats[:dependabot_count] += 1
-
-    repository = find_or_create_repository(repo_name)
-    return unless repository
-
-    existing_issue = find_or_build_issue_by_uuid(repository, pr_data['id'])
-    return unless existing_issue
-
-    if existing_issue.persisted?
-      if pr_data['updated_at']
-        existing_issue.update(updated_at: Time.parse(pr_data['updated_at']))
-      end
-      stats[:review_thread_count] += 1
-    else
-      issue = create_pr_from_data(repository, pr_data)
-      if issue&.persisted?
-        stats[:created_count] += 1
-        stats[:review_thread_count] += 1
-      end
-    end
-  end
-  
   def self.map_github_pr_data(pr_data, repository, actor_login = nil)
     # Support both old format (full data) and new format (minimal data)
     # Old format has pr_data['user'], new format requires actor_login parameter
@@ -460,8 +239,7 @@ class Import < ApplicationRecord
     attrs[:node_id] = pr_data['node_id'] if pr_data['node_id']
     attrs[:title] = sanitize_string(pr_data['title']) if pr_data['title']
     attrs[:body] = sanitize_string(pr_data['body']) if pr_data['body']
-    # Default to 'open' if state is not present (degraded format)
-    attrs[:state] = pr_data['state'] || 'open'
+    attrs[:state] = pr_data['state'] if pr_data['state']
     attrs[:locked] = pr_data['locked'] if pr_data.key?('locked')
     attrs[:comments_count] = pr_data['comments'] if pr_data['comments']
     attrs[:created_at] = Time.parse(pr_data['created_at']) if pr_data['created_at']
@@ -471,7 +249,8 @@ class Import < ApplicationRecord
     attrs[:assignees] = (pr_data['assignees'] || []).map { |a| sanitize_string(a['login']) } if pr_data['assignees']
     attrs[:author_association] = sanitize_string(pr_data['author_association']) if pr_data['author_association']
     attrs[:state_reason] = sanitize_string(pr_data['state_reason']) if pr_data['state_reason']
-    attrs[:merged_at] = Time.parse(pr_data['merged_at']) if pr_data['merged_at']
+    merged_at = pr_data['merged_at'] || pr_data.dig('pull_request', 'merged_at')
+    attrs[:merged_at] = Time.parse(merged_at) if merged_at
     attrs[:merged_by] = sanitize_string(pr_data['merged_by']&.dig('login')) if pr_data['merged_by']
     attrs[:closed_by] = sanitize_string(pr_data['closed_by']&.dig('login')) if pr_data['closed_by']
     attrs[:draft] = pr_data['draft'] if pr_data.key?('draft')
@@ -488,20 +267,18 @@ class Import < ApplicationRecord
   end
   
   def self.save_issue_with_metadata(issue, stats = nil)
-    if issue.closed_at.present?
-      issue.time_to_close = issue.closed_at - issue.created_at
-    end
+    issue.time_to_close = issue.closed_at && issue.created_at && issue.closed_at - issue.created_at
     
     begin
-      if issue.save
-        affected_package_ids = issue.update_dependabot_metadata
-        if stats && affected_package_ids.any?
-          stats[:affected_package_ids].merge(affected_package_ids)
-        end
-        true
-      else
-        false
+      affected_package_ids = Issue.transaction(requires_new: true) do
+        raise ActiveRecord::Rollback unless issue.save(touch: false)
+
+        issue.update_dependabot_metadata
       end
+      return false unless affected_package_ids
+
+      stats[:affected_package_ids].merge(affected_package_ids) if stats
+      true
     rescue ActiveRecord::RecordNotUnique, PG::UniqueViolation => e
       # Handle unique constraint violations
       if e.message.include?('index_issues_on_repository_id_and_number_unique')
@@ -542,19 +319,6 @@ class Import < ApplicationRecord
       Repository.find_by('lower(full_name) = ? AND host_id = ?', repo_name.downcase, github_host.id)
     rescue => e
       Rails.logger.error "Failed to find/create repository #{repo_name}: #{e.message}"
-      nil
-    end
-  end
-  
-  def self.create_pr_from_data(repository, pr_data)
-    issue = find_or_build_issue_by_uuid(repository, pr_data['id'])
-    return nil unless issue
-    issue.assign_attributes(map_github_pr_data(pr_data, repository))
-    
-    # Use save_issue_with_metadata to handle duplicate constraints
-    if save_issue_with_metadata(issue)
-      issue
-    else
       nil
     end
   end
