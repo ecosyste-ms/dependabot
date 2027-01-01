@@ -136,7 +136,9 @@ class Advisory < ApplicationRecord
   end
   
   def self.sync_fast
-    sync_from_api_fast
+    ScheduledTaskLock.new('advisories:sync_fast').synchronize do |lock|
+      sync_from_api_fast { lock.verify! }
+    end
   end
   
   def self.sync_from_api_fast(params = {})
@@ -152,6 +154,7 @@ class Advisory < ApplicationRecord
     current_page = sync_params[:page]
     
     loop do
+      yield if block_given?
       sync_params[:page] = current_page
       
       response = fetch_advisories_from_api(sync_params)
@@ -160,7 +163,8 @@ class Advisory < ApplicationRecord
       advisories_data = response[:data]
       break if advisories_data.empty?
       
-      advisories_data.each do |advisory_data|
+      advisories_data.each_with_index do |advisory_data, index|
+        yield if block_given? && (index % 100).zero?
         process_advisory_data_fast(advisory_data)
         total_synced += 1
       end
