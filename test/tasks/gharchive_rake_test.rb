@@ -2,10 +2,48 @@ require 'test_helper'
 require 'rake'
 
 class GharchiveRakeTest < ActiveSupport::TestCase
+  setup do
+    Rails.application.load_tasks unless Rake::Task.task_defined?('gharchive:import_24_hours')
+    @task = Rake::Task['gharchive:import_24_hours']
+  end
+
+  test 'a concurrent invocation skips both feeds without releasing the running import' do
+    original = ENV['OPENDIGGER_ENABLED']
+    ENV['OPENDIGGER_ENABLED'] = 'true'
+    GharchiveImportLock.new.synchronize do |owner|
+      output, = capture_io { @task.execute }
+      assert_match /Skipping/, output
+      assert_not_requested :get, /.*/
+      assert owner.renew
+    end
+  ensure
+    ENV['OPENDIGGER_ENABLED'] = original
+  end
+
+  test 'an expired owner stops before the next hour and leaves the new lock intact' do
+    key = GharchiveImportLock::KEY
+    request = stub_request(:get, %r{http://data\.gharchive\.org/}).to_return do
+      REDIS.set(key, 'new-owner', ex: 60)
+      { body: Zlib.gzip("{}\n") }
+    end
+
+    error = assert_raises(RuntimeError) { capture_io { @task.execute } }
+    assert_match /Lost gharchive/, error.message
+    assert_requested request, times: 1
+    assert_equal 'new-owner', REDIS.get(key)
+  ensure
+    REDIS.del(key) if key
+  end
+
+  test 'an interrupted task releases its lock' do
+    Import.expects(:import_range).raises('interrupted')
+    assert_raises(RuntimeError) { capture_io { @task.execute } }
+    assert_not REDIS.exists?(GharchiveImportLock::KEY)
+  end
+
   test 'the hourly task gates OpenDigger downloads and retries independently of GH Archive' do
     original = ENV['OPENDIGGER_ENABLED']
-    Rails.application.load_tasks unless Rake::Task.task_defined?('gharchive:import_24_hours')
-    task = Rake::Task['gharchive:import_24_hours']
+    task = @task
     travel_to Time.utc(2026, 12, 30, 7) do
       archive = Zlib.gzip("{}\n")
       stub_request(:get, %r{http://data\.gharchive\.org/}).to_return(body: archive)

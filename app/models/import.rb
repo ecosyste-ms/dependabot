@@ -76,6 +76,7 @@ class Import < ApplicationRecord
     current_time = start_time.beginning_of_hour
     
     while current_time <= end_time
+      yield if block_given?
       results[:total_hours] += 1
       hour_str = current_time.strftime('%Y-%m-%d %H:00 UTC')
       

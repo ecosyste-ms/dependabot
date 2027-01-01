@@ -18,10 +18,14 @@ namespace :gharchive do
   
   desc "Import past 24 hours of Dependabot PRs from GHArchive"
   task import_24_hours: :environment do
+    GharchiveImportLock.new.synchronize { |lock| import_recent_archives(lock) }
+  end
+
+  def import_recent_archives(lock)
     end_time = Time.now.utc
     start_time = 24.hours.ago.utc
     
-    Import.import_range(start_time, end_time)
+    Import.import_range(start_time, end_time) { lock.verify! }
     
     # Retry any failed imports from the past 24 hours
     failed_imports = Import.failed_imports_last_24_hours
@@ -30,10 +34,12 @@ namespace :gharchive do
         next unless ENV['OPENDIGGER_ENABLED'] == 'true' && import.created_at >= 24.hours.ago
       end
 
+      lock.verify!
       import.retry!
     end
 
     if ENV['OPENDIGGER_ENABLED'] == 'true'
+      lock.verify!
       Import.import_hour(end_time - 2.hours, source: :opendigger)
     end
   end
