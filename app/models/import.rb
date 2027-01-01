@@ -53,7 +53,6 @@ class Import < ApplicationRecord
       stats = Zlib::GzipReader.wrap(StringIO.new(response.body)) { |gzip| process_gharchive_data(gzip) }
     end
 
-    update_package_counts(stats)
     Advisory.refresh_pending_merge_rates
     counts = stats.except(:affected_package_ids)
     import.update!(**counts, imported_at: Time.current, success: true, error_message: nil)
@@ -150,8 +149,11 @@ class Import < ApplicationRecord
     process_events(data.each_line.lazy.map { |line| JSON.parse(line) })
   end
 
+  EVENT_BATCH_SIZE = 25
+
   def self.process_events(events)
     stats = default_stats
+    batch = []
     events.each do |event|
       counter = EVENT_COUNTERS[event['type']]
       next unless counter
@@ -168,6 +170,8 @@ class Import < ApplicationRecord
       branch = data.dig('head', 'ref')
       author ||= 'dependabot[bot]' if branch&.include?('dependabot')
       if !author && !branch
+        # Sparse events can refer to a PR opened earlier in this batch.
+        save_event_batch(batch, stats) unless batch.empty?
         author = Issue.joins(:repository).where(number: data['number'])
           .where('lower(repositories.full_name) = ?', event['repo']['name'].downcase).pick(:user)
       end
@@ -178,18 +182,32 @@ class Import < ApplicationRecord
       repository = find_or_create_repository(event['repo']['name'])
       next unless repository
 
-      # Comments carry the issue ID, while pull events carry the pull ID.
-      issue = repository.issues.find_or_initialize_by(number: data['number'])
-      fresh = issue.new_record?
-      issue.uuid = data['id'] if fresh
-      apply_event(issue, event, data, repository, author)
-      next unless issue.changed?
-
-      if save_issue_with_metadata(issue, stats)
-        stats[fresh ? :created_count : :updated_count] += 1
-      end
+      batch << [repository, event, data, author]
+      save_event_batch(batch, stats) if batch.size == EVENT_BATCH_SIZE
     end
+    save_event_batch(batch, stats) unless batch.empty?
     stats
+  end
+
+  def self.save_event_batch(batch, stats)
+    recount = Set.new
+    transaction(requires_new: true) do
+      batch.each do |repository, event, data, author|
+        # Comments carry the issue ID, while pull events carry the pull ID.
+        issue = repository.issues.find_or_initialize_by(number: data['number'])
+        fresh = issue.new_record?
+        issue.uuid = data['id'] if fresh
+        apply_event(issue, event, data, repository, author)
+        next unless issue.changed?
+
+        if save_issue_with_metadata(issue, recount)
+          stats[fresh ? :created_count : :updated_count] += 1
+        end
+      end
+      update_package_counts(recount)
+    end
+    stats[:affected_package_ids].merge(recount)
+    batch.clear
   end
 
   def self.apply_event(issue, event, data, repository, author)
@@ -267,18 +285,18 @@ class Import < ApplicationRecord
     attrs
   end
   
-  def self.save_issue_with_metadata(issue, stats = nil)
+  def self.save_issue_with_metadata(issue, recount = nil)
     issue.time_to_close = issue.closed_at && issue.created_at && issue.closed_at - issue.created_at
     
     begin
       affected_package_ids = Issue.transaction(requires_new: true) do
         raise ActiveRecord::Rollback unless issue.save(touch: false)
 
-        issue.update_dependabot_metadata
+        issue.update_dependabot_metadata(recount: recount)
       end
       return false unless affected_package_ids
 
-      stats[:affected_package_ids].merge(affected_package_ids) if stats
+      recount&.merge(affected_package_ids)
       true
     rescue ActiveRecord::RecordNotUnique, PG::UniqueViolation => e
       # Handle unique constraint violations
@@ -324,16 +342,11 @@ class Import < ApplicationRecord
     end
   end
   
-  def self.update_package_counts(stats)
-    affected_package_ids = stats[:affected_package_ids]
+  def self.update_package_counts(affected_package_ids)
     return unless affected_package_ids&.any?
-    
-    Rails.logger.info "Updating repository counts for #{affected_package_ids.size} affected packages"
     
     Package.where(id: affected_package_ids.to_a).find_each do |package|
       package.update_unique_repositories_counts!
     end
-    
-    Rails.logger.info "Repository counts updated for affected packages"
   end
 end

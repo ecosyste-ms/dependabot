@@ -99,6 +99,49 @@ class ImportTest < ActiveSupport::TestCase
     assert_requested :get, url, times: 1
   end
 
+  test "an interrupted archive commits only recounted batches and retries the remainder" do
+    hour = Time.utc(2026, 12, 30, 5)
+    events = (Import::EVENT_BATCH_SIZE + 1).times.map do |i|
+      event = JSON.parse(package_event(hour))
+      event['payload']['issue'].merge!('number' => i + 1, 'id' => i + 1)
+      event.to_json
+    end
+    complete = events.join("\n")
+    stub_request(:get, Import.url_for(hour)).to_return(
+      { body: Zlib.gzip(complete + "\n{") }, { body: Zlib.gzip(complete) }
+    )
+
+    recounts = []
+    listener = lambda do |*args|
+      sql = args.last[:sql]
+      recounts << sql if sql.include?('UPDATE "packages"') && sql.include?('"unique_repositories_count"')
+    end
+    ActiveSupport::Notifications.subscribed(listener, 'sql.active_record') do
+      assert_not Import.import_hour(hour)[:success]
+      assert_equal Import::EVENT_BATCH_SIZE, IssuePackage.count
+      assert_equal IssuePackage.count, Package.sole.open_issues_count
+      assert_equal 1, recounts.size
+
+      assert Import.sole.retry![:success]
+      assert_equal events.size, IssuePackage.count
+      assert_equal events.size, Package.sole.open_issues_count
+      assert_equal 1, Package.sole.unique_repositories_count
+      assert_equal 2, recounts.size
+    end
+  end
+
+  test "a sparse event can resolve the author of a PR buffered earlier in the archive" do
+    hour = Time.utc(2026, 12, 30, 5)
+    close = { type: 'PullRequestEvent', repo: { name: 'org/project' }, created_at: (hour + 1.minute).iso8601,
+              payload: { action: 'merged', pull_request: { id: 55, number: 12 } } }
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip([package_event(hour), close.to_json].join("\n")))
+    result = Import.import_hour(hour)
+    assert result[:success], result[:error]
+    assert_equal 2, result[:dependabot_count]
+    assert_equal hour + 1.minute, Issue.sole.merged_at
+    assert_equal 1, Package.sole.merged_issues_count
+  end
+
   test "retrying a failed OpenDigger import restores the PR and its package links" do
     hour = Time.utc(2026, 12, 30, 5)
     stub_request(:get, 'https://gharchive.open-digger.net/2026-12-30-5.json.gz')
