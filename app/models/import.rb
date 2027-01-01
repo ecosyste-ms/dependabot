@@ -54,7 +54,7 @@ class Import < ApplicationRecord
     end
 
     update_package_counts(stats)
-    Advisory.update_merge_rates_for_advisories_with_issues
+    Advisory.refresh_pending_merge_rates
     counts = stats.except(:affected_package_ids)
     import.update!(**counts, imported_at: Time.current, success: true, error_message: nil)
     { success: true, **counts }

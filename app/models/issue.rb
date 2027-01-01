@@ -10,6 +10,12 @@ class Issue < ApplicationRecord
 
   after_update :adjust_package_status_counts, if: -> { saved_change_to_state? || saved_change_to_merged_at? }
 
+  after_update :mark_advisory_merge_rates_pending, if: :saved_change_to_merged_at?
+
+  def mark_advisory_merge_rates_pending
+    Advisory.where(id: issue_advisories.select(:advisory_id)).update_all(merge_rate_pending: true)
+  end
+
   scope :past_year, -> { where('created_at > ?', 1.year.ago) }
   scope :bot, -> { where('issues.user ILIKE ?', '%[bot]') }
   scope :human, -> { where.not('issues.user ILIKE ?', '%[bot]') }

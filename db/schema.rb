@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_07_10_153105) do
+ActiveRecord::Schema[8.1].define(version: 2027_01_01_165900) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pg_stat_statements"
@@ -40,6 +40,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_07_10_153105) do
     t.string "url"
     t.string "uuid", null: false
     t.datetime "withdrawn_at"
+    t.boolean "merge_rate_pending", default: false, null: false
+    t.index ["id"], name: "index_advisories_pending_merge_rate", where: "merge_rate_pending"
     t.index ["identifiers"], name: "index_advisories_on_identifiers", using: :gin
     t.index ["issues_count"], name: "index_advisories_on_issues_count"
     t.index ["merge_rate"], name: "index_advisories_on_merge_rate"
