@@ -876,17 +876,20 @@ class Issue < ApplicationRecord
   end
   
   def extract_advisory_identifiers(text)
-    self.class.cached_advisory_identifiers.select do |identifier|
-      text.include?(identifier)
-    end
+    self.class.advisory_matcher.matches(text)
   end
-  
+
+  def self.advisory_matcher
+    @advisory_matcher ||= AdvisoryMatcher.new(cached_advisory_identifiers)
+  end
+
   def self.cached_advisory_identifiers
     @cached_advisory_identifiers ||= Advisory.pluck(:identifiers).flatten.uniq
   end
   
   def self.clear_advisory_identifiers_cache
     @cached_advisory_identifiers = nil
+    @advisory_matcher = nil
   end
   
   def security_related?

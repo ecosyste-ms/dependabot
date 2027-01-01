@@ -1104,6 +1104,15 @@ class IssueTest < ActiveSupport::TestCase
       assert_equal identifiers1.sort, identifiers3.sort # Same content, but freshly loaded
     end
     
+    should "preserve literal, overlapping and repeated matches in catalogue order" do
+      @advisory1.update!(identifiers: %w[abc prefix-12345678 other-12345678 12345678 a.b αβγδε CVE-2023-1234 CVE-2023-12345])
+      text = "αβγδε abc ABC axb other-12345678 CVE-2023-12345 abc"
+      expected = Issue.cached_advisory_identifiers.select { |id| text.include?(id) }
+      assert_equal expected, @issue.extract_advisory_identifiers(text)
+      @advisory1.update!(identifiers: ['ABC'])
+      assert_equal ['ABC'], @issue.extract_advisory_identifiers(text)
+    end
+
     should "parse and link advisories" do
       assert_equal 0, @issue.advisories.count
       
