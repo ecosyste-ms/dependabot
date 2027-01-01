@@ -1,10 +1,10 @@
 class OwnersController < ApplicationController
+  include OwnerPagination
+
   before_action :find_host
 
   def index
-    @scope = @host.repositories.without_hidden_owner.where.not(owner: nil).group(:owner).count.sort_by{|k,v| -v }
-    @pagy, @owners = pagy_array(@scope)
-    @hidden_owners = @host.owners.hidden.pluck(:login).map(&:downcase).to_set
+    load_owners
   end
 
   def show
