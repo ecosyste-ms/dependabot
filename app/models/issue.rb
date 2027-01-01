@@ -880,16 +880,19 @@ class Issue < ApplicationRecord
   end
 
   def self.advisory_matcher
-    @advisory_matcher ||= AdvisoryMatcher.new(cached_advisory_identifiers)
+    # A build in progress can only populate the cache it started with.
+    cache = @advisory_cache ||= Concurrent::Map.new
+    cache.fetch_or_store(:matcher) do
+      AdvisoryMatcher.new(Advisory.pluck(:identifiers).flatten.uniq)
+    end
   end
 
   def self.cached_advisory_identifiers
-    @cached_advisory_identifiers ||= Advisory.pluck(:identifiers).flatten.uniq
+    advisory_matcher.identifiers
   end
-  
+
   def self.clear_advisory_identifiers_cache
-    @cached_advisory_identifiers = nil
-    @advisory_matcher = nil
+    @advisory_cache = nil
   end
   
   def security_related?
