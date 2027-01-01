@@ -1,8 +1,10 @@
 class AdvisoryMatcher
   WIDTH = 8
 
+  attr_reader :identifiers
+
   def initialize(identifiers)
-    @identifiers = identifiers
+    @identifiers = identifiers.freeze
     @short = []
     @suffixes = {}
     identifiers.each_with_index do |identifier, index|

@@ -1113,6 +1113,28 @@ class IssueTest < ActiveSupport::TestCase
       assert_equal ['ABC'], @issue.extract_advisory_identifiers(text)
     end
 
+    should "match the last window and identifiers shorter than a window" do
+      @advisory1.update!(identifiers: %w[abc 12345678 CVE-2023-1234])
+      assert_equal ['abc'], @issue.extract_advisory_identifiers('abc')
+      assert_equal ['12345678'], @issue.extract_advisory_identifiers('12345678')
+      assert_equal ['CVE-2023-1234'], @issue.extract_advisory_identifiers('x CVE-2023-1234')
+    end
+
+    should "discard a matcher invalidated while its identifiers load" do
+      changed = false
+      listener = lambda do |*args|
+        next if changed || !args.last[:sql].include?('SELECT "advisories"."identifiers"')
+
+        changed = true
+        @advisory1.update!(identifiers: ['replacement'])
+      end
+
+      ActiveSupport::Notifications.subscribed(listener, 'sql.active_record') do
+        @issue.extract_advisory_identifiers(@issue.body)
+      end
+      assert_equal ['replacement'], @issue.extract_advisory_identifiers('CVE-2023-1234 replacement')
+    end
+
     should "parse and link advisories" do
       assert_equal 0, @issue.advisories.count
       
