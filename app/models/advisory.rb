@@ -135,32 +135,40 @@ class Advisory < ApplicationRecord
     sync_all
   end
   
+  SYNC_STATE_KEY = "dependabot:#{Rails.env}:advisories:sync_state"
+
   def self.sync_fast
     ScheduledTaskLock.new('advisories:sync_fast').synchronize do |lock|
-      sync_from_api_fast { lock.verify! }
+      started_at = Time.current.utc
+      previous, full = REDIS.hmget(SYNC_STATE_KEY, 'last_sync', 'last_full_sync')
+      incremental = previous && full && Time.iso8601(full) > started_at - 1.day
+
+      # The API caches pages, including empty results, for up to a day.
+      params = { sort: 'id', order: 'asc', sync_started_at: started_at.iso8601(6) }
+      params[:updated_after] = (Time.iso8601(previous) - 5.minutes).iso8601 if incremental
+      count = sync_from_api_fast(params) { lock.verify! }
+
+      lock.verify!
+      REDIS.hset(SYNC_STATE_KEY, 'last_sync', started_at.iso8601,
+                 'last_full_sync', incremental ? full : started_at.iso8601)
+      count
     end
   end
-  
+
   def self.sync_from_api_fast(params = {})
-    sync_params = {
-      per_page: params[:per_page] || 1000,
-      page: params[:page] || 1
-    }
-    
-    sync_params[:ecosystem] = params[:ecosystem] if params[:ecosystem].present?
-    sync_params[:severity] = params[:severity] if params[:severity].present?
-    
+    sync_params = { per_page: 1000 }.merge(params)
     total_synced = 0
-    current_page = sync_params[:page]
+    current_page = params[:page] || 1
     
     loop do
       yield if block_given?
       sync_params[:page] = current_page
       
       response = fetch_advisories_from_api(sync_params)
-      break unless response[:success]
+      raise "Advisory sync failed on page #{current_page}: #{response[:error]}" unless response[:success]
       
       advisories_data = response[:data]
+      raise "Expected an advisory array on page #{current_page}" unless advisories_data.is_a?(Array)
       break if advisories_data.empty?
       
       advisories_data.each_with_index do |advisory_data, index|
@@ -251,8 +259,7 @@ class Advisory < ApplicationRecord
       epss_percentile: advisory_data['epss_percentile']
     )
     
-    advisory.save
-  rescue => e
+    advisory.save!
   end
   
   def self.match_advisory_to_issues(advisory)
