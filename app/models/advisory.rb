@@ -137,20 +137,32 @@ class Advisory < ApplicationRecord
   
   SYNC_STATE_KEY = "dependabot:#{Rails.env}:advisories:sync_state"
 
+  def self.sync_checkpoint(now)
+    previous, full = REDIS.hmget(SYNC_STATE_KEY, 'last_sync', 'last_full_sync')
+    return unless previous && full
+
+    previous = Time.iso8601(previous).utc
+    full = Time.iso8601(full).utc
+    [previous, full] if full.to_date == now.to_date && previous.between?(full, now)
+  rescue ArgumentError
+    nil
+  end
+
   def self.sync_fast
     ScheduledTaskLock.new('advisories:sync_fast').synchronize do |lock|
       started_at = Time.current.utc
-      previous, full = REDIS.hmget(SYNC_STATE_KEY, 'last_sync', 'last_full_sync')
-      incremental = previous && full && Time.iso8601(full) > started_at - 1.day
+      previous, full = sync_checkpoint(started_at)
 
       # The API caches pages, including empty results, for up to a day.
       params = { sort: 'id', order: 'asc', sync_started_at: started_at.iso8601(6) }
-      params[:updated_after] = (Time.iso8601(previous) - 5.minutes).iso8601 if incremental
+      params[:updated_after] = (previous - 5.minutes).iso8601 if previous
       count = sync_from_api_fast(params) { lock.verify! }
 
       lock.verify!
+      raise 'Empty full advisory sync' if !previous && count.zero?
+
       REDIS.hset(SYNC_STATE_KEY, 'last_sync', started_at.iso8601,
-                 'last_full_sync', incremental ? full : started_at.iso8601)
+                 'last_full_sync', (full || started_at).iso8601)
       count
     end
   end
@@ -158,6 +170,7 @@ class Advisory < ApplicationRecord
   def self.sync_from_api_fast(params = {})
     sync_params = { per_page: 1000 }.merge(params)
     total_synced = 0
+    failures = 0
     current_page = params[:page] || 1
     
     loop do
@@ -173,14 +186,24 @@ class Advisory < ApplicationRecord
       
       advisories_data.each_with_index do |advisory_data, index|
         yield if block_given? && (index % 100).zero?
+        unless advisory_data.is_a?(Hash) && advisory_data["uuid"].is_a?(String) && advisory_data["uuid"].present?
+          failures += 1
+          Rails.logger.warn("Invalid advisory on page #{current_page} at offset #{index}")
+          next
+        end
         process_advisory_data_fast(advisory_data)
         total_synced += 1
+      rescue ActiveRecord::RecordInvalid, ActiveRecord::RecordNotUnique, ActiveRecord::ValueTooLong, ActiveRecord::NotNullViolation => error
+        failures += 1
+        Rails.logger.warn("Failed to save advisory #{advisory_data['uuid'].inspect}: #{error.class}")
       end
       
       current_page += 1
       puts "Page #{current_page - 1}: #{advisories_data.length} advisories, #{total_synced} total synced"
     end
     
+    raise "Failed to save #{failures} advisories" if failures.positive?
+
     total_synced
   end
   
