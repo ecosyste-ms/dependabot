@@ -613,11 +613,11 @@ class Issue < ApplicationRecord
     nil
   end
 
-  def update_dependabot_metadata
+  def update_dependabot_metadata(recount: nil)
     metadata = parse_dependabot_metadata
     affected_package_ids = if metadata.present?
       update_column(:dependency_metadata, metadata)
-      create_package_associations(metadata)
+      create_package_associations(metadata, recount: recount)
     else
       []
     end
