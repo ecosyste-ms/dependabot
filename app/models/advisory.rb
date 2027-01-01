@@ -6,6 +6,9 @@ class Advisory < ApplicationRecord
   
   after_save :clear_issue_advisory_cache
   after_destroy :clear_issue_advisory_cache
+  # A matcher rebuilt during the transaction can see either version.
+  after_commit :clear_issue_advisory_cache
+  after_rollback :clear_issue_advisory_cache
 
   scope :by_severity, ->(severity) { where(severity: severity.upcase) if severity.present? }
   scope :by_ecosystem, ->(ecosystem) {
