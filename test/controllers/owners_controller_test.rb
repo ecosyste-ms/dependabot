@@ -1,6 +1,30 @@
 require "test_helper"
 
 class OwnersControllerTest < ActionDispatch::IntegrationTest
+  test "owner lists paginate visible owner counts consistently across HTML and JSON" do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    host.owners.create!(login: 'Hidden', hidden: true)
+    %w[hidden hidden hidden Top Top Beta Alpha].each_with_index do |login, i|
+      host.repositories.create!(full_name: "#{login}/repo#{i}", owner: login)
+    end
+    host.repositories.create!(full_name: 'unknown/repo', owner: nil)
+
+    get api_v1_host_owners_path(host, per_page: 2)
+    assert_response :success
+    assert_equal '3', response.headers['total-count']
+    assert_equal '2', response.headers['total-pages']
+    assert_equal [['Top', 2], ['Alpha', 1]], response.parsed_body.map { |row| row.values_at('login', 'repositories_count') }
+    assert_equal api_v1_host_owner_url(host, 'Top'), response.parsed_body.first['owner_url']
+
+    get api_v1_host_owners_path(host, page: 2, per_page: 2)
+    assert_equal ['Beta'], response.parsed_body.pluck('login')
+
+    get host_owners_path(host, page: 2, per_page: 2)
+    assert_response :success
+    assert_select '.card-title a', text: 'Beta', count: 1
+    assert_select '.nav-link.active .badge', text: '3'
+  end
+
   test "owner issues page" do
     host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
     repository = Repository.create!(host: host, full_name: 'rails/rails', owner: 'rails')
