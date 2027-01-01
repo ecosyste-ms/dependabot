@@ -18,7 +18,7 @@ namespace :gharchive do
   
   desc "Import past 24 hours of Dependabot PRs from GHArchive"
   task import_24_hours: :environment do
-    GharchiveImportLock.new.synchronize { |lock| import_recent_archives(lock) }
+    ScheduledTaskLock.new('gharchive:import_24_hours').synchronize { |lock| import_recent_archives(lock) }
   end
 
   def import_recent_archives(lock)
