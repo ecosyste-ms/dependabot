@@ -70,6 +70,17 @@ class ImportTest < ActiveSupport::TestCase
     assert_equal 0, final.merge_rate
   end
 
+  test "a PR body links only complete advisory identifiers sharing the same suffix" do
+    target = Advisory.create!(uuid: 'target', identifiers: ['GHSA-abcd-efgh-ijkl'])
+    Advisory.create!(uuid: 'other', identifiers: ['GHSA-xxxx-efgh-ijkl'])
+    hour = Time.utc(2026, 12, 30, 5)
+    event = JSON.parse(package_event(hour))
+    event['payload']['issue']['body'] = 'Fixes GHSA-abcd-efgh-ijkl (GHSA-abcd-efgh-ijkl)'
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(event.to_json))
+    assert Import.import_hour(hour)[:success]
+    assert_equal [target.id], Issue.sole.advisory_ids
+  end
+
   test "OpenDigger combines sparse events and comment snapshots by repository and number" do
     hour = Time.utc(2026, 12, 30, 5)
     Import.create!(filename: Import.filename_for(hour), success: true)
