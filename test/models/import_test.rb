@@ -5,6 +5,71 @@ class ImportTest < ActiveSupport::TestCase
     @host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
   end
 
+  test "archive refreshes changed advisory rates including earlier enrichment and skips unrelated links" do
+    hour = Time.utc(2026, 12, 30, 5)
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(package_event(hour)))
+    assert Import.import_hour(hour)[:success]
+    issue = Issue.sole
+    advisory = Advisory.create!(uuid: 'affected')
+    other = Advisory.create!(uuid: 'other')
+    issue.advisories << advisory
+    assert advisory.reload.merge_rate_pending?
+    [13, 14].each do |number|
+      sibling = issue.repository.issues.create!(host: @host, number: number, uuid: number.to_s, pull_request: true)
+      sibling.advisories << advisory
+      sibling.advisories << other
+    end
+    other.update_columns(merge_rate: 50, merge_rate_pending: false)
+    advisory.update_column(:merge_rate_pending, false)
+
+    later = hour + 1.hour
+    event = JSON.parse(package_event(later))
+    event['payload']['issue']['state'] = 'closed'
+    event['payload']['issue']['pull_request']['merged_at'] = later.iso8601
+    stub_request(:get, Import.url_for(later)).to_return(body: Zlib.gzip(event.to_json))
+    result = Import.import_hour(later)
+    assert result[:success], result[:error]
+    assert_equal 33.33, advisory.reload.merge_rate
+    assert_not advisory.merge_rate_pending?
+    assert_equal 50, other.reload.merge_rate
+  end
+
+  test "retry refreshes pending rates after link creation and resets the last deleted link" do
+    hour = Time.utc(2026, 12, 30, 5)
+    advisory = Advisory.create!(uuid: 'linked')
+    repo = @host.repositories.create!(full_name: 'org/repo')
+    issue = repo.issues.create!(host: @host, number: 1, uuid: '1', merged_at: hour)
+    issue.advisories << advisory
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(''))
+    Advisory.stubs(:refresh_pending_merge_rates).raises(ActiveRecord::Deadlocked)
+    assert_not Import.import_hour(hour)[:success]
+    assert advisory.reload.merge_rate_pending?
+    Advisory.unstub(:refresh_pending_merge_rates)
+    assert Import.sole.retry![:success]
+    assert_equal 100, advisory.reload.merge_rate
+
+    issue.destroy!
+    assert advisory.reload.merge_rate_pending?
+    assert Import.import_hour(hour)[:success]
+    assert_equal 0, advisory.reload.merge_rate
+    assert_not advisory.merge_rate_pending?
+  end
+
+  test "a failed batch leaves its flags intact for the next import" do
+    hour = Time.utc(2026, 12, 30, 5)
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(''))
+    Advisory.insert_all!(101.times.map { |i| { uuid: "pending-#{i}", merge_rate_pending: true, merge_rate: 10 } })
+    final = Advisory.last
+    connection = Advisory.connection
+    connection.execute("ALTER TABLE advisories ADD CONSTRAINT reject_last_rate CHECK (id != #{final.id} OR merge_rate_pending)")
+    assert_not Import.import_hour(hour)[:success]
+    assert_equal [final.id], Advisory.where(merge_rate_pending: true).pluck(:id)
+    connection.execute("ALTER TABLE advisories DROP CONSTRAINT reject_last_rate")
+    assert Import.sole.retry![:success]
+    assert_not final.reload.merge_rate_pending?
+    assert_equal 0, final.merge_rate
+  end
+
   test "OpenDigger combines sparse events and comment snapshots by repository and number" do
     hour = Time.utc(2026, 12, 30, 5)
     Import.create!(filename: Import.filename_for(hour), success: true)

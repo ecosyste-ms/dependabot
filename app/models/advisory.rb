@@ -277,29 +277,26 @@ class Advisory < ApplicationRecord
     end
   end
   
-  def calculate_merge_rate
-    return 0.0 if issues_count == 0
-    
-    merged_count = issues.where.not(merged_at: nil).count
-    return 0.0 if merged_count == 0
-    
-    total_prs = issues.count
-    return 0.0 if total_prs == 0
-    
-    (merged_count.to_f / total_prs * 100).round(2)
-  end
-  
-  def update_merge_rate!
-    new_rate = calculate_merge_rate
-    update_column(:merge_rate, new_rate) if merge_rate != new_rate
-  end
-  
-  def self.update_merge_rates_for_advisories_with_issues
-    with_issues.find_each do |advisory|
-      advisory.update_merge_rate!
+  def self.refresh_pending_merge_rates
+    where(merge_rate_pending: true).in_batches(of: 100) do |batch|
+      transaction do
+        ids = batch.order(:id).lock.pluck(:id)
+        next if ids.empty?
+
+        rates = IssueAdvisory.joins(:issue).where(advisory_id: ids).group(:advisory_id)
+          .select("advisory_id, ROUND(100.0 * COUNT(issues.merged_at) / COUNT(*), 2) AS rate")
+
+        connection.execute(<<~SQL)
+          UPDATE advisories
+          SET merge_rate = COALESCE(rates.rate, 0), merge_rate_pending = FALSE
+          FROM (#{where(id: ids).select(:id).to_sql}) AS pending
+          LEFT JOIN (#{rates.to_sql}) AS rates ON rates.advisory_id = pending.id
+          WHERE advisories.id = pending.id
+        SQL
+      end
     end
   end
-  
+
   def parse_and_link_issues
     return 0 if identifiers.blank?
       
