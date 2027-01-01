@@ -8,6 +8,29 @@ class Api::V1::PackagesControllerTest < ActionDispatch::IntegrationTest
     @python_package = Package.create!(name: 'requests', ecosystem: 'pip')
   end
 
+  test "package lists return counts without loading issue records" do
+    host = Host.create!(name: 'GitHub', url: 'https://github.com', kind: 'github')
+    repo = Repository.create!(host: host, full_name: 'org/project')
+    issue = Issue.create!(repository: repo, host: host, number: 1, uuid: 'pr-1', state: 'open', pull_request: true)
+    IssuePackage.create!(issue: issue, package: @npm_package, pr_created_at: Time.current)
+
+    %w[/api/v1/packages /api/v1/packages/npm].each do |path|
+      loaded = []
+      subscriber = ->(*args) { loaded << args.last[:class_name] }
+      ActiveSupport::Notifications.subscribed(subscriber, 'instantiation.active_record') do
+        get path, params: { per_page: 2, sort: 'issues_count', order: 'desc' }, as: :json
+      end
+      assert_response :success
+      package = response.parsed_body.fetch('packages').first
+      assert_equal 'lodash', package['name']
+      assert_equal 1, package['issues_count']
+      assert_equal 1, package['unique_repositories_count']
+      assert_equal 1, package['unique_repositories_count_past_30_days']
+      assert_not_includes loaded, 'Issue'
+      assert_not_includes loaded, 'IssuePackage'
+    end
+  end
+
   test "should lookup package by npm purl" do
     get lookup_api_v1_packages_path, params: { purl: 'pkg:npm/lodash@4.17.21' }
     

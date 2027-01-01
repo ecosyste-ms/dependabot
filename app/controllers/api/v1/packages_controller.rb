@@ -2,7 +2,7 @@ require 'package_url'
 
 class Api::V1::PackagesController < Api::V1::ApplicationController
   def index
-    scope = Package.includes(:issues)
+    scope = Package.all
     
     # Filter by ecosystem
     if params[:ecosystem].present?
