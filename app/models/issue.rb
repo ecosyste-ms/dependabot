@@ -973,6 +973,7 @@ class Issue < ApplicationRecord
       true
     rescue Octokit::NotFound
       Rails.logger.warn "PR not found on GitHub: #{repository.full_name}##{number}"
+      yield if block_given?
       false
     rescue Octokit::Unauthorized, Octokit::Forbidden => e
       Rails.logger.warn "GitHub API auth error for #{repository.full_name}##{number}: #{e.message}"
@@ -983,26 +984,45 @@ class Issue < ApplicationRecord
     end
   end
 
+  def enrichment_cooldown_key
+    "dependabot:enrichment:#{id}"
+  end
+
+  def self.each_enrichment_candidate(limit, deadline)
+    incomplete_prs.select(:id).find_in_batches do |batch|
+      return if Time.current >= deadline || limit <= 0
+
+      cooldowns = REDIS.mget(*batch.map(&:enrichment_cooldown_key))
+      ids = batch.zip(cooldowns).filter_map { |issue, cooldown| issue.id unless cooldown }
+      ids.first(limit).each_slice(100) do |slice|
+        incomplete_prs.where(id: slice).preload(:host, :repository).order(:id).each do |issue|
+          return if Time.current >= deadline
+
+          yield issue
+          limit -= 1
+          return if limit.zero?
+        end
+      end
+    end
+  end
+
   def self.enrich_incomplete_prs(limit: 1000, max_duration: 55.minutes)
     start_time = Time.current
     enriched_count = 0
     failed_count = 0
 
-    incomplete_prs.limit(limit).find_each do |issue|
-      # Check if we've exceeded the time limit
-      if Time.current - start_time >= max_duration
-        Rails.logger.info "Stopping enrichment: reached time limit of #{max_duration / 60} minutes"
-        break
-      end
-
-      if issue.enrich_from_github_api
+    each_enrichment_candidate(limit, start_time + max_duration) do |issue|
+      not_found = false
+      enriched = issue.enrich_from_github_api { not_found = true }
+      if enriched
         enriched_count += 1
       else
         failed_count += 1
       end
 
-      # Sleep to respect rate limits (5000 requests/hour = 0.72s per request)
-      # Use 0.8s to be conservative and leave headroom
+      if not_found || (enriched && (issue.title.nil? || issue.body.nil? || issue.node_id.nil?))
+        REDIS.set(issue.enrichment_cooldown_key, '1', ex: 24.hours.to_i)
+      end
       sleep 0.8
     end
 

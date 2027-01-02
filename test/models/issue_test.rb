@@ -1560,6 +1560,57 @@ class IssueTest < ActiveSupport::TestCase
     end
   end
 
+  test "enrichment skips unavailable and still incomplete PRs without spending the next run's budget" do
+    prs = (1..3).map do |number|
+      Issue.create!(repository: @repository, host: @host, number: number, uuid: "cooldown-#{number}",
+                    user: 'dependabot[bot]', pull_request: true, state: 'open')
+    end
+    keys = prs.map(&:enrichment_cooldown_key)
+    REDIS.del(*keys)
+    Issue.stubs(:sleep)
+    client = mock('github')
+    Octokit::Client.stubs(:new).returns(client)
+    client.expects(:pull_request).with(@repository.full_name, 1).raises(Octokit::NotFound)
+    client.expects(:pull_request).with(@repository.full_name, 2).returns(OpenStruct.new(title: 'No body', node_id: 'PR2'))
+    client.expects(:pull_request).with(@repository.full_name, 3).returns(OpenStruct.new(title: 'Complete', node_id: 'PR3', body: 'Details'))
+
+    first = Issue.enrich_incomplete_prs(limit: 2)
+    assert_equal 1, first[:failed]
+    assert_equal 1, first[:enriched]
+    assert_in_delta 24.hours.to_i, REDIS.ttl(keys.first), 5
+    assert_in_delta 24.hours.to_i, REDIS.ttl(keys.second), 5
+    assert_equal 1, Issue.enrich_incomplete_prs(limit: 1)[:enriched]
+    assert_equal 'Details', prs.last.reload.body
+    assert_nil REDIS.get(keys.last)
+    assert_equal 0, Issue.enrich_incomplete_prs[:enriched]
+  ensure
+    REDIS.del(*keys) if keys
+  end
+
+  test "GitHub and save failures remain eligible for the next enrichment run" do
+    pr = Issue.create!(repository: @repository, host: @host, number: 4, uuid: 'retry-enrichment',
+                       user: 'dependabot[bot]', pull_request: true, state: 'open')
+    key = pr.enrichment_cooldown_key
+    REDIS.del(key)
+    Issue.stubs(:sleep)
+    client = mock('github')
+    Octokit::Client.stubs(:new).returns(client)
+    client.expects(:pull_request).with(@repository.full_name, 4).times(5)
+      .raises(Octokit::Forbidden).raises(Octokit::Unauthorized).raises(Faraday::TimeoutError)
+      .returns(OpenStruct.new(title: "Invalid\0title", node_id: 'PR4', body: 'Details'))
+      .returns(OpenStruct.new(title: 'Recovered', node_id: 'PR4', body: 'Details'))
+
+    4.times do
+      assert_equal 1, Issue.enrich_incomplete_prs[:failed]
+      assert_nil REDIS.get(key)
+      assert_nil pr.reload.title
+    end
+    assert_equal 1, Issue.enrich_incomplete_prs[:enriched]
+    assert_equal 'Recovered', pr.reload.title
+  ensure
+    REDIS.del(key) if key
+  end
+
   context 'enrich_from_github_api' do
     should "enrich incomplete PR with API data" do
       incomplete_pr = Issue.create!(
