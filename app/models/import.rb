@@ -179,10 +179,7 @@ class Import < ApplicationRecord
 
       stats[:dependabot_count] += 1
       stats[counter] += 1
-      repository = find_or_create_repository(event['repo']['name'])
-      next unless repository
-
-      batch << [repository, event, data, author]
+      batch << [event['repo']['name'], event, data, author]
       save_event_batch(batch, stats) if batch.size == EVENT_BATCH_SIZE
     end
     save_event_batch(batch, stats) unless batch.empty?
@@ -190,6 +187,12 @@ class Import < ApplicationRecord
   end
 
   def self.save_event_batch(batch, stats)
+    repositories = repositories_for_batch(batch.map(&:first))
+    batch.map! do |name, *args|
+      repository = repositories[name.downcase]
+      [repository, *args] if repository
+    end
+    batch.compact!
     results = {}
     until batch.empty?
       missing = {}
@@ -332,20 +335,25 @@ class Import < ApplicationRecord
     end
   end
   
-  def self.find_or_create_repository(repo_name)
-    owner_name, repo_name_only = repo_name.split('/', 2)
-    return nil unless owner_name && repo_name_only
-    
+  def self.repositories_for_batch(names)
     github_host = Host.find_by(name: 'GitHub')
-    return nil unless github_host
+    return {} unless github_host
 
-    hidden_owner = github_host.owners.hidden.where('lower(login) = ?', owner_name.downcase).exists?
-    return nil if hidden_owner
-    
-    # Use case-insensitive lookup to match the existing index
-    existing_repo = Repository.find_by('lower(full_name) = ? AND host_id = ?', repo_name.downcase, github_host.id)
-    return existing_repo if existing_repo
-    
+    names = names.uniq(&:downcase).select { |name| name.include?('/') }
+    owners = names.map { |name| name.split('/', 2).first.downcase }.uniq
+    hidden = github_host.owners.hidden.where('lower(login) IN (?)', owners).pluck(:login).map(&:downcase).to_set
+    names.reject! { |name| hidden.include?(name.split('/', 2).first.downcase) }
+
+    existing = Repository.where(host: github_host).where('lower(full_name) IN (?)', names.map(&:downcase))
+      .index_by { |repo| repo.full_name.downcase }
+    names.each do |name|
+      existing[name.downcase] ||= create_repository(github_host, name)
+    end
+    existing
+  end
+
+  def self.create_repository(github_host, repo_name)
+    owner_name = repo_name.split('/', 2).first
     begin
       Repository.create!(
         full_name: repo_name,

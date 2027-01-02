@@ -413,8 +413,25 @@ class ImportTest < ActiveSupport::TestCase
     )
     Owner.create!(host: @host, login: "hidden-org", hidden: true)
 
-    assert_nil Import.send(:find_or_create_repository, repository.full_name)
-    assert_nil Import.send(:find_or_create_repository, "HIDDEN-ORG/new")
+    hour = Time.utc(2026, 12, 30, 5)
+    events = [repository.full_name, 'HIDDEN-ORG/new', 'org/project', 'Org/Project', 'other/repo'].each_with_index.map do |name, i|
+      event = JSON.parse(package_event(hour))
+      event['repo']['name'] = name
+      event['payload']['issue'].merge!('number' => i + 1, 'id' => i + 1)
+      event.to_json
+    end
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(events.join("\n")))
+    queries = []
+    listener = ->(*args) { queries << args.last[:sql] if args.last[:sql].include?('lower(full_name)') }
+    ActiveSupport::Notifications.subscribed(listener, 'sql.active_record') do
+      result = Import.import_hour(hour)
+      assert result[:success], result[:error]
+      assert_equal 5, result[:dependabot_count]
+      assert_equal 3, result[:created_count]
+    end
+    assert_equal 1, queries.size
+    assert_equal [3, 4], Repository.find_by!(full_name: 'org/project').issues.order(:number).pluck(:number)
+    assert_empty repository.issues
     assert_not Repository.exists?(host: @host, full_name: "HIDDEN-ORG/new")
   end
 
