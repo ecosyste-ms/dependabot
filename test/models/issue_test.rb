@@ -1587,6 +1587,30 @@ class IssueTest < ActiveSupport::TestCase
     REDIS.del(*keys) if keys
   end
 
+  test "GitHub and save failures remain eligible for the next enrichment run" do
+    pr = Issue.create!(repository: @repository, host: @host, number: 4, uuid: 'retry-enrichment',
+                       user: 'dependabot[bot]', pull_request: true, state: 'open')
+    key = pr.enrichment_cooldown_key
+    REDIS.del(key)
+    Issue.stubs(:sleep)
+    client = mock('github')
+    Octokit::Client.stubs(:new).returns(client)
+    client.expects(:pull_request).with(@repository.full_name, 4).times(5)
+      .raises(Octokit::Forbidden).raises(Octokit::Unauthorized).raises(Faraday::TimeoutError)
+      .returns(OpenStruct.new(title: "Invalid\0title", node_id: 'PR4', body: 'Details'))
+      .returns(OpenStruct.new(title: 'Recovered', node_id: 'PR4', body: 'Details'))
+
+    4.times do
+      assert_equal 1, Issue.enrich_incomplete_prs[:failed]
+      assert_nil REDIS.get(key)
+      assert_nil pr.reload.title
+    end
+    assert_equal 1, Issue.enrich_incomplete_prs[:enriched]
+    assert_equal 'Recovered', pr.reload.title
+  ensure
+    REDIS.del(key) if key
+  end
+
   context 'enrich_from_github_api' do
     should "enrich incomplete PR with API data" do
       incomplete_pr = Issue.create!(

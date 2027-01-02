@@ -973,6 +973,7 @@ class Issue < ApplicationRecord
       true
     rescue Octokit::NotFound
       Rails.logger.warn "PR not found on GitHub: #{repository.full_name}##{number}"
+      yield if block_given?
       false
     rescue Octokit::Unauthorized, Octokit::Forbidden => e
       Rails.logger.warn "GitHub API auth error for #{repository.full_name}##{number}: #{e.message}"
@@ -1011,16 +1012,17 @@ class Issue < ApplicationRecord
     failed_count = 0
 
     each_enrichment_candidate(limit, start_time + max_duration) do |issue|
-      if issue.enrich_from_github_api
+      not_found = false
+      enriched = issue.enrich_from_github_api { not_found = true }
+      if enriched
         enriched_count += 1
       else
         failed_count += 1
       end
 
-      if issue.title.nil? || issue.body.nil? || issue.node_id.nil?
+      if not_found || (enriched && (issue.title.nil? || issue.body.nil? || issue.node_id.nil?))
         REDIS.set(issue.enrichment_cooldown_key, '1', ex: 24.hours.to_i)
       end
-
       sleep 0.8
     end
 
