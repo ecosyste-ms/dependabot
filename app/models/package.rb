@@ -217,27 +217,42 @@ class Package < ApplicationRecord
     end
   end
 
-  def update_unique_repositories_counts!
-    total_count = issues.joins(:repository).distinct.count('repositories.id')
-    past_30_days_count = issues.joins(:repository, :issue_packages)
-                               .where(issue_packages: { pr_created_at: 30.days.ago.. })
-                               .distinct
-                               .count('repositories.id')
+  def self.counts_for_packages(ids)
+    links = IssuePackage.where(package_id: ids)
+    types = Hash.new { |hash, id| hash[id] = {} }
+    links.where.not(update_type: nil).group(:package_id, :update_type).count.each do |(id, type), count|
+      types[id][type] = count
+    end
 
-    @issue_status_counts = nil
-    status_counts = issue_status_counts
+    rows = links.left_joins(issue: :repository).group(:package_id).pluck(
+      :package_id,
+      Arel.sql("COUNT(DISTINCT repositories.id)"),
+      Arel.sql("COUNT(DISTINCT repositories.id) FILTER (WHERE issue_packages.pr_created_at >= ?)", 30.days.ago),
+      Arel.sql("MAX(issue_packages.pr_created_at)"),
+      Arel.sql("COUNT(issues.id) FILTER (WHERE issues.merged_at IS NULL AND issues.state IS DISTINCT FROM 'closed')"),
+      Arel.sql("COUNT(issues.merged_at)"),
+      Arel.sql("COUNT(*) FILTER (WHERE issues.merged_at IS NULL AND issues.state = 'closed')")
+    ).to_h { |id, *counts| [id, counts] }
 
-    update_columns(
-      unique_repositories_count: total_count,
-      unique_repositories_count_past_30_days: past_30_days_count,
-      latest_issue_at: issue_packages.maximum(:pr_created_at),
-      open_issues_count: status_counts['open'],
-      merged_issues_count: status_counts['merged'],
-      closed_issues_count: status_counts['closed'],
-      update_type_counts: issue_packages.group(:update_type).count.reject { |k, _| k.nil? }
-    )
+    ids.to_h do |id|
+      total, recent, latest, open, merged, closed = rows.fetch(id, [0, 0, nil, 0, 0, 0])
+      [id, {
+        unique_repositories_count: total,
+        unique_repositories_count_past_30_days: recent,
+        latest_issue_at: latest,
+        open_issues_count: open,
+        merged_issues_count: merged,
+        closed_issues_count: closed,
+        update_type_counts: types[id]
+      }]
+    end
   end
-  
+
+  def update_unique_repositories_counts!(counts = Package.counts_for_packages([id]).fetch(id))
+    @issue_status_counts = nil
+    update_columns(counts)
+  end
+
   def advisories
     Advisory.by_package(ecosystem, name)
   end

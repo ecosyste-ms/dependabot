@@ -345,8 +345,9 @@ class Import < ApplicationRecord
   def self.update_package_counts(affected_package_ids)
     return unless affected_package_ids&.any?
     
-    Package.where(id: affected_package_ids.to_a).find_each do |package|
-      package.update_unique_repositories_counts!
+    Package.where(id: affected_package_ids.to_a).find_in_batches(batch_size: 100) do |packages|
+      counts = Package.counts_for_packages(packages.map(&:id))
+      packages.each { |package| package.update_unique_repositories_counts!(counts.fetch(package.id)) }
     end
   end
 end

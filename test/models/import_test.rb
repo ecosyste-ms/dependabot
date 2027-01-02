@@ -110,6 +110,30 @@ class ImportTest < ActiveSupport::TestCase
     assert_requested :get, url, times: 1
   end
 
+  test "one batch groups counts across packages and separates issue statuses" do
+    hour = Time.current.utc.beginning_of_hour
+    events = %w[alpha beta alpha].each_with_index.map do |name, i|
+      event = JSON.parse(package_event(hour, "Bump #{name} from 1.0.0 to 2.0.0"))
+      data = event['payload']['issue']
+      data.merge!('number' => i + 1, 'id' => i + 1, 'created_at' => (hour - i.days * 31).iso8601)
+      data['state'] = 'closed' if i > 0
+      data['pull_request']['merged_at'] = hour.iso8601 if i == 2
+      event.to_json
+    end
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip(events.join("\n")))
+    queries = []
+    listener = ->(*args) { queries << args.last[:sql] if args.last[:sql].include?('COUNT(DISTINCT repositories.id)') }
+    ActiveSupport::Notifications.subscribed(listener, 'sql.active_record') do
+      result = Import.import_hour(hour)
+      assert result[:success], result[:error]
+    end
+
+    assert_equal 1, queries.size
+    assert_equal [[1, 1, 1, 1, 0, { 'major' => 2 }], [1, 0, 0, 0, 1, { 'major' => 1 }]],
+      Package.order(:name).pluck(:unique_repositories_count, :unique_repositories_count_past_30_days,
+        :open_issues_count, :merged_issues_count, :closed_issues_count, :update_type_counts)
+  end
+
   test "an interrupted archive commits only recounted batches and retries the remainder" do
     hour = Time.utc(2026, 12, 30, 5)
     events = (Import::EVENT_BATCH_SIZE + 1).times.map do |i|
