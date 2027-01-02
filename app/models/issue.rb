@@ -973,10 +973,20 @@ class Issue < ApplicationRecord
       true
     rescue Octokit::NotFound
       Rails.logger.warn "PR not found on GitHub: #{repository.full_name}##{number}"
-      yield if block_given?
+      yield :not_found if block_given?
+      false
+    rescue *Octokit::RATE_LIMITED_ERRORS
+      yield :rate_limited if block_given?
       false
     rescue Octokit::Unauthorized, Octokit::Forbidden => e
       Rails.logger.warn "GitHub API auth error for #{repository.full_name}##{number}: #{e.message}"
+      false
+    rescue Octokit::ClientError => e
+      if e.response_status == 429
+        yield :rate_limited if block_given?
+      else
+        Rails.logger.error "Failed to enrich PR #{repository.full_name}##{number}: #{e.message}"
+      end
       false
     rescue => e
       Rails.logger.error "Failed to enrich PR #{repository.full_name}##{number}: #{e.message}"
@@ -1012,15 +1022,20 @@ class Issue < ApplicationRecord
     failed_count = 0
 
     each_enrichment_candidate(limit, start_time + max_duration) do |issue|
-      not_found = false
-      enriched = issue.enrich_from_github_api { not_found = true }
+      failure = nil
+      enriched = issue.enrich_from_github_api { |reason| failure = reason }
       if enriched
         enriched_count += 1
       else
         failed_count += 1
       end
 
-      if not_found || (enriched && (issue.title.nil? || issue.body.nil? || issue.node_id.nil?))
+      if failure == :rate_limited
+        Rails.logger.warn "Stopping PR enrichment after hitting GitHub's rate limit"
+        break
+      end
+
+      if failure == :not_found || (enriched && (issue.title.nil? || issue.body.nil? || issue.node_id.nil?))
         REDIS.set(issue.enrichment_cooldown_key, '1', ex: 24.hours.to_i)
       end
       sleep 0.8

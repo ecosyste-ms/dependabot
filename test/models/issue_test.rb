@@ -1587,6 +1587,40 @@ class IssueTest < ActiveSupport::TestCase
     REDIS.del(*keys) if keys
   end
 
+  test "enrichment stops at GitHub rate limits and retries the same PR next run" do
+    prs = [11, 12].map do |number|
+      Issue.create!(repository: @repository, host: @host, number: number, uuid: "rate-limit-#{number}",
+                    user: 'dependabot[bot]', pull_request: true, state: 'open')
+    end
+    keys = prs.map(&:enrichment_cooldown_key)
+    REDIS.del(*keys)
+    Issue.stubs(:sleep)
+    url = "https://api.github.com/repos/#{@repository.full_name}/pulls"
+    headers = { 'Content-Type' => 'application/json' }
+    first = stub_request(:get, "#{url}/11").to_return(
+      { status: 403, headers: headers, body: { message: 'API rate limit exceeded' }.to_json },
+      { status: 403, headers: headers, body: { message: 'You have exceeded a secondary rate limit' }.to_json },
+      { status: 429, headers: headers, body: { message: 'Too many requests' }.to_json },
+      { status: 403, headers: headers, body: { message: 'Resource not accessible' }.to_json }
+    )
+    second = stub_request(:get, "#{url}/12").to_return(
+      headers: headers, body: { title: 'Recovered', body: 'Details', node_id: 'PR12' }.to_json
+    )
+
+    3.times do
+      assert_equal 1, Issue.enrich_incomplete_prs[:failed]
+      assert_not_requested second
+      assert_nil REDIS.get(keys.first)
+    end
+
+    assert_equal 1, Issue.enrich_incomplete_prs[:enriched]
+    assert_requested first, times: 4
+    assert_requested second, times: 1
+    assert_equal 'Recovered', prs.last.reload.title
+  ensure
+    REDIS.del(*keys) if keys
+  end
+
   test "GitHub and save failures remain eligible for the next enrichment run" do
     pr = Issue.create!(repository: @repository, host: @host, number: 4, uuid: 'retry-enrichment',
                        user: 'dependabot[bot]', pull_request: true, state: 'open')
