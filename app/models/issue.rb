@@ -167,7 +167,7 @@ class Issue < ApplicationRecord
     host.host_instance.issue_url(repository, self)
   end
 
-  def parse_dependabot_metadata(fallback_ecosystem: nil)
+  def parse_dependabot_metadata(fallback_ecosystem: nil, &lookup)
     # Return nil if we don't have enough data to parse
     return nil if title.blank?
 
@@ -196,7 +196,7 @@ class Issue < ApplicationRecord
             repository_url: repo_url
           }],
           path: requirement_from_to_match[:path],
-          ecosystem: infer_ecosystem_from_path(requirement_from_to_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url),
+          ecosystem: infer_ecosystem_from_path(requirement_from_to_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url, &lookup),
         }
       end
       
@@ -213,7 +213,7 @@ class Issue < ApplicationRecord
             new_version: requirement_to_match[:new_version],
             repository_url: repo_url
           }],
-          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url),
+          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url, &lookup),
         }
       end
     end
@@ -260,7 +260,7 @@ class Issue < ApplicationRecord
           repository_url: repo_url
         }],
         path: single_match[:path],
-        ecosystem: infer_ecosystem_from_path(single_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url),
+        ecosystem: infer_ecosystem_from_path(single_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url, &lookup),
       }
     end
     
@@ -304,7 +304,7 @@ class Issue < ApplicationRecord
         prefix: prefix,
         packages: packages,
         path: path.presence,
-        ecosystem: infer_ecosystem_from_path(path.presence, inferred_ecosystem) || discover_ecosystem_from_repository_urls(packages),
+        ecosystem: infer_ecosystem_from_path(path.presence, inferred_ecosystem) || discover_ecosystem_from_repository_urls(packages, &lookup),
       }
     end
     
@@ -328,7 +328,7 @@ class Issue < ApplicationRecord
             repository_url: repo_url
           }],
           path: single_no_version_match[:path],
-          ecosystem: infer_ecosystem_from_path(single_no_version_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url),
+          ecosystem: infer_ecosystem_from_path(single_no_version_match[:path], inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url, &lookup),
         }
       end
     end
@@ -351,7 +351,7 @@ class Issue < ApplicationRecord
           update_count: update_count,
           packages: packages,
           path: path,
-          ecosystem: infer_ecosystem_from_path(path, inferred_ecosystem) || discover_ecosystem_from_repository_urls(packages),
+          ecosystem: infer_ecosystem_from_path(path, inferred_ecosystem) || discover_ecosystem_from_repository_urls(packages, &lookup),
         }
       else
         # For group updates without parseable package details, return basic info
@@ -410,7 +410,7 @@ class Issue < ApplicationRecord
             new_version: version_match[:new_version],
             repository_url: repo_url
           }],
-          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url),
+          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url, &lookup),
         }
       else
         # Return basic info even without version details
@@ -420,7 +420,7 @@ class Issue < ApplicationRecord
             name: package_name,
             repository_url: repo_url
           }],
-          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url),
+          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_url(repo_url, &lookup),
         }
       end
     end
@@ -432,7 +432,7 @@ class Issue < ApplicationRecord
         return {
           prefix: "Remove",
           packages: removal_packages,
-          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_urls(removal_packages),
+          ecosystem: infer_ecosystem_from_path(nil, inferred_ecosystem) || discover_ecosystem_from_repository_urls(removal_packages, &lookup),
         }
       end
     end
@@ -613,8 +613,7 @@ class Issue < ApplicationRecord
     nil
   end
 
-  def update_dependabot_metadata(recount: nil)
-    metadata = parse_dependabot_metadata
+  def update_dependabot_metadata(recount: nil, metadata: parse_dependabot_metadata)
     affected_package_ids = if metadata.present?
       update_column(:dependency_metadata, metadata)
       create_package_associations(metadata, recount: recount)
@@ -806,18 +805,18 @@ class Issue < ApplicationRecord
     existing_package = Package.where("LOWER(repository_url) = LOWER(?)", repository_url).first
     return existing_package.ecosystem if existing_package
     
-    # If not found locally, try packages.ecosyste.ms API
+    return yield(repository_url, -> { fetch_ecosystem_from_packages_api(repository_url) }) if block_given?
     fetch_ecosystem_from_packages_api(repository_url)
   end
   
-  def discover_ecosystem_from_repository_urls(packages)
+  def discover_ecosystem_from_repository_urls(packages, &lookup)
     return nil unless packages.present?
     
     packages.each do |package_data|
       repository_url = package_data[:repository_url]
       next unless repository_url
       
-      ecosystem = discover_ecosystem_from_repository_url(repository_url)
+      ecosystem = discover_ecosystem_from_repository_url(repository_url, &lookup)
       return ecosystem if ecosystem
     end
     
