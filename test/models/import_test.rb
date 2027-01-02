@@ -134,6 +134,29 @@ class ImportTest < ActiveSupport::TestCase
         :open_issues_count, :merged_issues_count, :closed_issues_count, :update_type_counts)
   end
 
+  test "an archive resolves unknown ecosystems outside the write transaction and rereads the PR" do
+    hour = Time.utc(2026, 12, 30, 5)
+    event = JSON.parse(package_event(hour))
+    data = event['payload']['issue']
+    data.merge!('labels' => [], 'body' => 'Bumps [alpha](https://github.com/org/alpha)')
+    first = JSON.parse(package_event(hour, 'Bump beta from 1.0.0 to 2.0.0'))
+    first['payload']['issue'].merge!('number' => 2, 'id' => 2)
+    stub_request(:get, Import.url_for(hour)).to_return(body: Zlib.gzip([first, event, event].map(&:to_json).join("\n")))
+    depth = Issue.connection.open_transactions
+    observations = []
+    lookup = stub_request(:get, %r{https://packages.ecosyste.ms/api/v1/packages/lookup}).to_return do
+      observations << [Issue.connection.open_transactions, Package.sole.open_issues_count]
+      { body: [{ purl: 'pkg:npm/alpha' }].to_json }
+    end
+
+    result = Import.import_hour(hour)
+    assert result[:success], result[:error]
+    assert_equal [[depth, 1]], observations
+    assert_requested lookup, times: 1
+    assert_equal 2, result[:created_count]
+    assert_equal ['alpha'], Issue.find_by!(number: 12).packages.pluck(:name)
+  end
+
   test "an interrupted archive commits only recounted batches and retries the remainder" do
     hour = Time.utc(2026, 12, 30, 5)
     events = (Import::EVENT_BATCH_SIZE + 1).times.map do |i|

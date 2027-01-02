@@ -190,24 +190,43 @@ class Import < ApplicationRecord
   end
 
   def self.save_event_batch(batch, stats)
-    recount = Set.new
-    transaction(requires_new: true) do
-      batch.each do |repository, event, data, author|
-        # Comments carry the issue ID, while pull events carry the pull ID.
-        issue = repository.issues.find_or_initialize_by(number: data['number'])
-        fresh = issue.new_record?
-        issue.uuid = data['id'] if fresh
-        apply_event(issue, event, data, repository, author)
-        next unless issue.changed?
+    results = {}
+    until batch.empty?
+      missing = {}
+      recount = Set.new
+      transaction(requires_new: true) do
+        while (entry = batch.first)
+          repository, event, data, author = entry
+          issue = repository.issues.find_or_initialize_by(number: data['number'])
+          fresh = issue.new_record?
+          issue.uuid = data['id'] if fresh
+          apply_event(issue, event, data, repository, author)
+          if issue.changed?
+            metadata = issue.parse_dependabot_metadata do |url, fetch|
+              results.fetch(url) do
+                missing[url] = fetch
+                nil
+              end
+            end
+            break if missing.any?
 
-        if save_issue_with_metadata(issue, recount)
-          stats[fresh ? :created_count : :updated_count] += 1
+            if save_issue_with_metadata(issue, recount, metadata)
+              stats[fresh ? :created_count : :updated_count] += 1
+            end
+          end
+          batch.shift
+          results.clear
         end
+        update_package_counts(recount)
       end
-      update_package_counts(recount)
+      stats[:affected_package_ids].merge(recount)
+
+      # Retry this event against fresh issue data after the network wait.
+      missing.each do |url, fetch|
+        results[url] = fetch.call
+        break if results[url]
+      end
     end
-    stats[:affected_package_ids].merge(recount)
-    batch.clear
   end
 
   def self.apply_event(issue, event, data, repository, author)
@@ -285,14 +304,14 @@ class Import < ApplicationRecord
     attrs
   end
   
-  def self.save_issue_with_metadata(issue, recount = nil)
+  def self.save_issue_with_metadata(issue, recount = nil, metadata = issue.parse_dependabot_metadata)
     issue.time_to_close = issue.closed_at && issue.created_at && issue.closed_at - issue.created_at
     
     begin
       affected_package_ids = Issue.transaction(requires_new: true) do
         raise ActiveRecord::Rollback unless issue.save(touch: false)
 
-        issue.update_dependabot_metadata(recount: recount)
+        issue.update_dependabot_metadata(recount: recount, metadata: metadata)
       end
       return false unless affected_package_ids
 
